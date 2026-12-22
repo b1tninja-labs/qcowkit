@@ -1,0 +1,43 @@
+# qcowkit roadmap: the obligation matrix and the open decisions
+
+Written 2026-12-21. `qcowkit` is a sans-I/O Rust reader and writer for qcow2 disk images, split out of `imgkit` on
+2026-12-21 (the owner agreed: one format per crate; a converter with features comes later). Nothing below is built, so
+no row is `[ok]`. `PLAN.md` holds the design. Rows are `Status | Obligation | Anchor | Test`, the grammar
+`projecthub sync` reads for Rust projects; the row id leads the Obligation cell and the milestone closes it.
+
+Status:
+
+- `[ok]` the named tests exist and passed, and each was shown to fail when the behaviour it checks was broken once
+  (mutation run, then reverted). No row is `[ok]` yet.
+- `[open]` not built; every named test is a `(to be written)` `#[ignore]` stub under `tests/` whose reason names the
+  row id (never deleted, filled in when the row is built).
+
+Sources. The qcow2 specification (QEMU `docs/interop/qcow2.rst`) is **not in any local corpus**; `docs/sources.md`
+records the search and what has to be fetched. No row's detail is written from memory: every Anchor says
+`unverified` until the spec is supplied and read.
+
+## Milestones
+
+| Milestone | Ends with | Rows |
+|---|---|---|
+| M0 | The qcow2 specification supplied and pinned (tag matching the oracle, QEMU 11.1.4), or its absence accepted | none |
+| M1 | Read: header v2 and v3, L1 and L2 lookup, zero and unallocated clusters, hostile input bounded | `qcow2.read` |
+| M2 | Write: raw to qcow2 v3, refcounts consistent, round trip through the reader | `qcow2.write` |
+| M3 | Output checked against `qemu-img` where installed | `oracle.qemu-img` |
+
+## Obligations
+
+| Status | Obligation | Anchor | Test |
+|---|---|---|---|
+| [open] | `qcow2.read`: read a qcow2 image (version 2 and 3): header, L1 and L2 tables, cluster size, backing file named and never opened by the core, zero clusters, unallocated clusters read as zeros, compressed clusters refused until a row says otherwise; hostile input (counts, offsets and shifts sized from the file) fails with an error, not an abort. The caller supplies bytes through a `ByteSource` (M1) | qcow2 specification **not in any local corpus**; `docs/sources.md`; moved from `imgkit/ROADMAP.md` on 2026-12-21 | `qcow2_read::header_fields_by_hand`; `qcow2_read::l1_l2_lookup_reads_a_mapped_cluster`; `qcow2_read::unallocated_and_zero_clusters_read_as_zeros`; `qcow2_read::hostile_counts_error_without_allocating` (to be written; ignored stubs) |
+| [open] | `qcow2.write`: write a qcow2 image from raw (version 3, no compression, no encryption, no snapshots): refcount table and blocks consistent with the L2 tables, zero clusters not allocated; round trip through `qcow2.read`, and the result accepted by `qemu-img check` where it is installed (M2) | qcow2 specification **not in any local corpus**; `docs/sources.md`; moved from `imgkit/ROADMAP.md` on 2026-12-21 | `qcow2_write::raw_to_qcow2_round_trips`; `qcow2_write::refcounts_match_the_allocated_clusters`; `qcow2_write::zero_clusters_are_not_allocated` (to be written; ignored stubs) |
+| [open] | `oracle.qemu-img`: where `qemu-img` is installed (not on the Windows PATH as of 2026-12-16; version 11.1.4 is in the WSL distro `archlinux`, seen 2026-12-21), the writer's output is checked with `qemu-img check`, `qemu-img info --output=json` and `qemu-img convert -O raw` back to the source bytes; the tests skip with a printed reason when the binary is absent and are never counted as passing then. This is the qcow2 part of the row moved from imgkit; the VHD and VHDX oracle checks stay in imgkit (M3) | `qemu-img(1)`; **unverified** locally (no man page in the corpus) | `oracle::qcow2_is_accepted_by_qemu_img_check`; `oracle::qcow2_round_trips_through_qemu_img_convert`; `oracle::skips_when_qemu_img_is_absent` (to be written; ignored stubs) |
+
+## Owner decisions
+
+| # | Decision | Recommended |
+|---|---|---|
+| D1 | The qcow2 specification: fetch `docs/interop/qcow2.rst` at the QEMU tag matching the oracle (v11.1.4 if it exists) into `D:\reference` and import it into `primarysource` | Yes, before any format code; M0 |
+| D2 | `ByteSource`: depend on `diskkit`'s trait or define a same-shaped one here | Own, same shape as `diskkit::ByteSource` (`len`, exact `read_at`, plus a write side), zero dependencies, adapter later; revisit when `diskkit` is published |
+| D3 | Compressed clusters (deflate, zstd) and encryption, extended L2, snapshots, internal and external data files | Out of scope for the first release; refuse with a named error |
+| D4 | First release: the crates.io name `qcowkit` is a 0.0.1 placeholder owned by b1tninja; the first real release is a new version | Publish only after `qcow2.read` and `qcow2.write` are `[ok]`; `publish = false` until then |

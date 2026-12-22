@@ -1,0 +1,17 @@
+[package]
+name = "qcowkit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Sans-I/O reader and writer for qcow2 disk images"
+license = "Apache-2.0"
+readme = "README.md"
+publish = false # the crates.io name is a 0.0.1 placeholder; the first real release is a new version, see ROADMAP D4
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
