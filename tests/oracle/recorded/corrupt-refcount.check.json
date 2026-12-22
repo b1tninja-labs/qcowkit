@@ -1,0 +1,9 @@
+{
+    "image-end-offset": 65536,
+    "total-clusters": 4,
+    "corruptions": 1,
+    "check-errors": 7,
+    "allocated-clusters": 2,
+    "filename": "corrupt-refcount.qcow2",
+    "format": "qcow2"
+}

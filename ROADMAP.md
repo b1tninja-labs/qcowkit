@@ -12,15 +12,15 @@ Status:
 - `[open]` not built; every named test is a `(to be written)` `#[ignore]` stub under `tests/` whose reason names the
   row id (never deleted, filled in when the row is built).
 
-Sources. The qcow2 specification (QEMU `docs/interop/qcow2.rst`) is **not in any local corpus**; `docs/sources.md`
-records the search and what has to be fetched. No row's detail is written from memory: every Anchor says
+Sources. The qcow2 specification (QEMU `docs/interop/qcow2.rst`, v11.1.4) is on disk but **not yet in `primarysource`**
+and not yet read; `docs/sources.md` records the file and its hash. No row's detail is written from memory: every Anchor says
 `unverified` until the spec is supplied and read.
 
 ## Milestones
 
 | Milestone | Ends with | Rows |
 |---|---|---|
-| M0 | The qcow2 specification supplied and pinned (tag matching the oracle, QEMU 11.1.4), or its absence accepted | none |
+| M0 | The qcow2 specification supplied and pinned (done 2026-12-21: QEMU v11.1.4); oracle fixtures recorded (`tests/oracle/`) | none |
 | M1 | Read: header v2 and v3, L1 and L2 lookup, zero and unallocated clusters, hostile input bounded | `qcow2.read` |
 | M2 | Write: raw to qcow2 v3, refcounts consistent, round trip through the reader | `qcow2.write` |
 | M3 | Output checked against `qemu-img` where installed | `oracle.qemu-img` |
@@ -37,7 +37,7 @@ records the search and what has to be fetched. No row's detail is written from m
 
 | # | Decision | Recommended |
 |---|---|---|
-| D1 | The qcow2 specification: fetch `docs/interop/qcow2.rst` at the QEMU tag matching the oracle (v11.1.4 if it exists) into `D:\reference` and import it into `primarysource` | Yes, before any format code; M0 |
+| D1 | The qcow2 specification | Resolved 2026-12-21: `qcow2.rst` at QEMU v11.1.4 fetched to `D:\reference\qcow2\` (sha256 in `docs/sources.md`); import into `primarysource` is pending, and the file is not yet read for any row |
 | D2 | `ByteSource`: depend on `diskkit`'s trait or define a same-shaped one here | Own, same shape as `diskkit::ByteSource` (`len`, exact `read_at`, plus a write side), zero dependencies, adapter later; revisit when `diskkit` is published |
 | D3 | Compressed clusters (deflate, zstd) and encryption, extended L2, snapshots, internal and external data files | Out of scope for the first release; refuse with a named error |
 | D4 | First release: the crates.io name `qcowkit` is a 0.0.1 placeholder owned by b1tninja; the first real release is a new version | Publish only after `qcow2.read` and `qcow2.write` are `[ok]`; `publish = false` until then |

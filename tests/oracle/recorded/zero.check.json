@@ -1,0 +1,8 @@
+{
+    "image-end-offset": 458752,
+    "total-clusters": 16,
+    "check-errors": 0,
+    "allocated-clusters": 2,
+    "filename": "zero.qcow2",
+    "format": "qcow2"
+}

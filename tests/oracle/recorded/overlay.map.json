@@ -1,0 +1,3 @@
+[{ "start": 0, "length": 65536, "depth": 1, "present": true, "zero": false, "data": true, "compressed": false, "offset": 327680},
+{ "start": 65536, "length": 131072, "depth": 1, "present": false, "zero": true, "data": false, "compressed": false},
+{ "start": 196608, "length": 65536, "depth": 1, "present": true, "zero": false, "data": true, "compressed": false, "offset": 393216}]

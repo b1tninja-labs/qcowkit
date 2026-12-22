@@ -1,0 +1,8 @@
+{
+    "image-end-offset": 1376256,
+    "total-clusters": 16,
+    "check-errors": 0,
+    "allocated-clusters": 16,
+    "filename": "prealloc.qcow2",
+    "format": "qcow2"
+}

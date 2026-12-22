@@ -1,0 +1,33 @@
+#!/bin/sh
+# Deterministic qcow2 fixture builder. Read-only oracle use of qemu-img; writes only under $OUT.
+set -eu
+OUT="$1"; mkdir -p "$OUT"; cd "$OUT"
+rm -f *.qcow2 *.raw *.json *.txt
+Q=qemu-img
+$Q --version | head -1 > version.txt
+# base raw with a little data
+dd if=/dev/zero of=base.raw bs=1k count=256 2>/dev/null
+printf 'HELLO-QCOW2' | dd of=base.raw bs=1 seek=0 conv=notrunc 2>/dev/null
+printf 'TAIL' | dd of=base.raw bs=1 seek=200000 conv=notrunc 2>/dev/null
+$Q convert -f raw -O qcow2 -o compat=0.10 base.raw v2.qcow2
+$Q convert -f raw -O qcow2 -o compat=1.1 base.raw v3.qcow2
+$Q convert -f raw -O qcow2 -o compat=1.1,cluster_size=4096 base.raw v3-4k.qcow2
+$Q create -f qcow2 -o compat=1.1 empty.qcow2 1M
+$Q create -f qcow2 -o compat=1.1,backing_file=v3.qcow2,backing_fmt=qcow2 overlay.qcow2
+$Q convert -c -f raw -O qcow2 -o compat=1.1 base.raw compressed.qcow2
+$Q create -f qcow2 -o compat=1.1,preallocation=metadata prealloc.qcow2 1M
+# zero cluster: write data into clusters 0 and 2, then write zeroes over them with unmap off, so the L2 entries
+# carry the zero flag and stay allocated (v3 only); cluster 1 stays unallocated.
+$Q create -f qcow2 -o compat=1.1 zero.qcow2 1M
+qemu-io -f qcow2 -c 'write -P 0xab 0 64k' -c 'write -P 0xcd 128k 64k' -c 'write -z 0 64k' -c 'write -z 128k 64k' zero.qcow2 >/dev/null
+# corrupt refcount: flip a byte in the refcount table of a copy (offset from header field)
+cp v3.qcow2 corrupt-refcount.qcow2
+RT=$(od -An -t u1 -j 48 -N 8 v3.qcow2 | awk '{print ($1*72057594037927936)+($2*281474976710656)+($3*1099511627776)+($4*4294967296)+($5*16777216)+($6*65536)+($7*256)+$8}')
+printf '\377' | dd of=corrupt-refcount.qcow2 bs=1 seek=$RT conv=notrunc 2>/dev/null
+for f in v2 v3 v3-4k empty overlay compressed prealloc zero corrupt-refcount; do
+  $Q info --output=json -U "$f.qcow2" > "$f.info.json" 2>"$f.info.err" || true
+  $Q check --output=json -U "$f.qcow2" > "$f.check.json" 2>"$f.check.err" || true
+  $Q map --output=json -U "$f.qcow2" > "$f.map.json" 2>"$f.map.err" || true
+done
+sha256sum *.qcow2 *.raw > SHA256SUMS
+ls -l *.qcow2
