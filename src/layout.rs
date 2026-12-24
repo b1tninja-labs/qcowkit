@@ -6,6 +6,22 @@
 
 use crate::Error;
 
+/// Smallest `cluster_bits`: spec line 41 ("Must not be less than 9").
+const MIN_CLUSTER_BITS: u32 = 9;
+/// Largest `cluster_bits` the crate accepts: spec lines 43-45 (QEMU's 2 MB limit), the same cap as `Header::parse`.
+const MAX_CLUSTER_BITS: u32 = 21;
+/// Cap on the L1 table and on the refcount table, the crate's cap in `header.rs` (32 MiB).
+const MAX_TABLE_BYTES: u64 = 32 << 20;
+/// Bytes in a table entry: L1 entries, L2 entries and refcount table entries are each 64 bits (the `sizeof(uint64_t)` of the L2 formula,
+/// spec line 534; the entry layouts at lines 493-502 and 544-557).
+const ENTRY_SIZE: u64 = 8;
+/// Bits in a refcount entry: `refcount_order` 4 is 16 bits (spec lines 177-182: `refcount_bits = 1 << refcount_order`;
+/// the block formula is at line 484).
+const REFCOUNT_BITS: u64 = 16;
+/// Host offsets of metadata and clusters must stay below 2^56 (spec lines 469-471 and 524-525: 64 PB, 56 bits; L1 and
+/// L2 entries hold bits 9-55 of the offset, lines 550 and 591).
+const MAX_HOST_BYTES: u64 = 1 << 56;
+
 /// What the planner needs to know.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Params {
@@ -56,10 +72,450 @@ impl Layout {
     /// Plan the file for `params`, with 16-bit refcounts (`refcount_order` 4).
     ///
     /// # Errors
-    /// [`Error::Malformed`] for a `cluster_bits` outside 9 to 21 (the range `Header::parse` accepts);
-    /// [`Error::TooLarge`] when a table would exceed the 32 MiB cap or an offset would overflow 64 bits.
+    /// [`Error::Malformed`] for a `cluster_bits` outside 9 to 21 (the range `Header::parse` accepts), for more L2
+    /// tables than L1 entries, and for more data clusters than the L2 tables can hold;
+    /// [`Error::TooLarge`] when a table would exceed the 32 MiB cap or an offset would overflow 64 bits (or reach
+    /// 2^56, the largest host offset the L1 and L2 entries can hold).
     pub fn plan(params: &Params) -> Result<Self, Error> {
-        let _ = params;
-        Err(Error::Unsupported("layout planning is not built"))
+        let bits = params.cluster_bits;
+        if !(MIN_CLUSTER_BITS..=MAX_CLUSTER_BITS).contains(&bits) {
+            return Err(Error::Malformed("cluster_bits"));
+        }
+        let cluster_size = 1u64 << bits;
+
+        // Spec lines 534-537: l2_entries = cluster_size / sizeof(uint64_t); l1_index = (offset / cluster_size) /
+        // l2_entries. The L1 table needs one entry for each L2 table that covers a guest cluster, so
+        // l1_entries = ceil(guest clusters / l2_entries). `div_ceil` cannot overflow.
+        let l2_entries = cluster_size / ENTRY_SIZE;
+        let guest_clusters = params.virtual_size.div_ceil(cluster_size);
+        let l1_entries = guest_clusters.div_ceil(l2_entries);
+        if params.l2_tables > l1_entries {
+            return Err(Error::Malformed("more L2 tables than L1 entries"));
+        }
+        // An L2 table is one cluster of `l2_entries` entries (spec lines 518-519, 534). If the product overflows
+        // u64 it exceeds every `data_clusters`.
+        if let Some(capacity) = params.l2_tables.checked_mul(l2_entries) {
+            if params.data_clusters > capacity {
+                return Err(Error::Malformed(
+                    "more data clusters than the L2 tables hold",
+                ));
+            }
+        }
+        // The L1 table is l1_entries 8-byte entries in whole clusters (spec lines 517-518, header `l1_size` at lines
+        // 69-70). The cap is the one `Header::parse` applies to l1_size; it also makes the multiplication safe.
+        if l1_entries > MAX_TABLE_BYTES / ENTRY_SIZE {
+            return Err(Error::TooLarge("L1 table above 32 MiB"));
+        }
+        let l1_clusters = (l1_entries * ENTRY_SIZE).div_ceil(cluster_size);
+
+        // Everything except the refcount table and the refcount blocks: the header cluster, the L1 table, the L2
+        // tables and the data.
+        let base = 1u64
+            .checked_add(l1_clusters)
+            .and_then(|n| n.checked_add(params.l2_tables))
+            .and_then(|n| n.checked_add(params.data_clusters))
+            .ok_or(Error::TooLarge("cluster count overflows 64 bits"))?;
+
+        // Spec line 484: refcount_block_entries = cluster_size * 8 / refcount_bits, and the refcount table
+        // holds one 8-byte pointer per block (lines 463-467 and 496-499), so t(b) = ceil(8 b / cluster_size) table clusters.
+        let per_block = cluster_size * 8 / REFCOUNT_BITS;
+        // Find the least b with b * per_block >= base + t(b) + b (every cluster, the refcount structures included,
+        // has a refcount entry). Let g(b) = ceil((base + t(b) + b) / per_block); the answer is the least fixed
+        // point g(b) = b.
+        //
+        // Termination. g is monotone nondecreasing, and b starts at 0 <= g(0). While b != g(b) the iteration
+        // sets b to g(b) > b (by induction b <= the least fixed point, as g is monotone, so g(b) never jumps
+        // past it), so b strictly increases and ends on the least fixed point, which is therefore also the
+        // minimal block count. A fixed point exists: per_block >= 256 (cluster_size >= 512), t(b) <= b / 64 + 1,
+        // so for b >= base / (per_block - 2) + 2 we get b * per_block - b - t(b) - base >= 0, i.e. g(b) <= b.
+        // The loop is also bounded unconditionally: t(b) * cluster_size is checked against the 32 MiB cap on
+        // every pass, so b <= 32 MiB / 8 = 4 Mi and the loop runs at most 4 Mi + 1 times. In fact it runs only
+        // a handful of times: the first step is ceil(base / per_block) and each later step adds about 1/per_block
+        // of the previous one.
+        let mut blocks = 0u64;
+        let (blocks, table_clusters) = loop {
+            let table_bytes = blocks * ENTRY_SIZE; // blocks <= 4 Mi here, no overflow
+            let table_clusters = table_bytes.div_ceil(cluster_size);
+            let total = base
+                .checked_add(table_clusters)
+                .and_then(|n| n.checked_add(blocks))
+                .ok_or(Error::TooLarge("cluster count overflows 64 bits"))?;
+            let needed = total.div_ceil(per_block);
+            if needed == blocks {
+                break (blocks, table_clusters);
+            }
+            // needed > blocks. Spec gives no maximum for refcount_table_clusters; the crate caps the table at 32 MiB.
+            if needed > MAX_TABLE_BYTES / ENTRY_SIZE {
+                return Err(Error::TooLarge("refcount table above 32 MiB"));
+            }
+            blocks = needed;
+        };
+
+        let total_clusters = base
+            .checked_add(table_clusters)
+            .and_then(|n| n.checked_add(blocks))
+            .ok_or(Error::TooLarge("cluster count overflows 64 bits"))?;
+        let file_len = total_clusters
+            .checked_mul(cluster_size)
+            .filter(|&len| len <= MAX_HOST_BYTES)
+            .ok_or(Error::TooLarge("file length reaches 2^56 bytes"))?;
+        debug_assert!(file_len >= cluster_size);
+
+        // Every offset below is at most file_len <= 2^56, so none of these products can overflow.
+        let refcount_table_offset = cluster_size;
+        let refcount_blocks_offset = refcount_table_offset + table_clusters * cluster_size;
+        let l1_offset = refcount_blocks_offset + blocks * cluster_size;
+        let l2_offset = l1_offset + l1_clusters * cluster_size;
+        let data_offset = l2_offset + params.l2_tables * cluster_size;
+        Ok(Self {
+            cluster_size,
+            l1_entries,
+            refcount_table_offset,
+            refcount_table_clusters: table_clusters,
+            refcount_blocks_offset,
+            refcount_blocks: blocks,
+            l1_offset,
+            l1_clusters,
+            l2_offset,
+            data_offset,
+            total_clusters,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Header;
+
+    fn p(cluster_bits: u32, virtual_size: u64, l2_tables: u64, data_clusters: u64) -> Params {
+        Params {
+            cluster_bits,
+            virtual_size,
+            l2_tables,
+            data_clusters,
+        }
+    }
+
+    fn plan(
+        cluster_bits: u32,
+        virtual_size: u64,
+        l2_tables: u64,
+        data_clusters: u64,
+    ) -> Result<Layout, Error> {
+        Layout::plan(&p(cluster_bits, virtual_size, l2_tables, data_clusters))
+    }
+
+    /// Refcount table clusters for `blocks` blocks, written independently of `plan`.
+    fn table_clusters_for(blocks: u64, cluster_size: u64) -> u64 {
+        (blocks * 8).div_ceil(cluster_size)
+    }
+
+    /// Every invariant a plan has to satisfy for `params`.
+    fn check(params: &Params, l: &Layout) {
+        let cs = 1u64 << params.cluster_bits;
+        assert_eq!(l.cluster_size, cs);
+        let l2_entries = cs / 8;
+        let entries_per_block = cs * 8 / 16;
+        assert_eq!(
+            l.l1_entries,
+            params.virtual_size.div_ceil(cs).div_ceil(l2_entries)
+        );
+        assert_eq!(l.l1_clusters, (l.l1_entries * 8).div_ceil(cs));
+        // regions in order, aligned, contiguous
+        let regions = [
+            (0, 1),
+            (l.refcount_table_offset, l.refcount_table_clusters),
+            (l.refcount_blocks_offset, l.refcount_blocks),
+            (l.l1_offset, l.l1_clusters),
+            (l.l2_offset, params.l2_tables),
+            (l.data_offset, params.data_clusters),
+        ];
+        let mut next = 0u64;
+        for (offset, clusters) in regions {
+            assert_eq!(offset % cs, 0, "aligned");
+            assert_eq!(offset, next, "contiguous, ordered, not overlapping");
+            next = offset + clusters * cs;
+        }
+        assert_eq!(l.total_clusters * cs, next);
+        assert_eq!(l.file_len(), next);
+        assert_eq!(
+            l.total_clusters,
+            1 + l.refcount_table_clusters
+                + l.refcount_blocks
+                + l.l1_clusters
+                + params.l2_tables
+                + params.data_clusters
+        );
+        // every cluster has a refcount entry, and the table has room for the blocks
+        assert!(l.refcount_blocks * entries_per_block >= l.total_clusters);
+        assert!(l.refcount_table_clusters * cs >= l.refcount_blocks * 8);
+        assert_eq!(
+            l.refcount_table_clusters,
+            table_clusters_for(l.refcount_blocks, cs)
+        );
+        // minimal: one block fewer would not cover the clusters it would leave
+        let fewer = l.refcount_blocks - 1;
+        assert!(
+            fewer * entries_per_block < l.total_clusters,
+            "weak minimality"
+        );
+        let total_with_fewer =
+            l.total_clusters - l.refcount_table_clusters + table_clusters_for(fewer, cs) - 1;
+        assert!(
+            fewer * entries_per_block < total_with_fewer,
+            "strict minimality"
+        );
+    }
+
+    #[test]
+    fn empty_image_is_header_table_and_one_block() {
+        let l = plan(16, 0, 0, 0).unwrap();
+        assert_eq!(l.l1_entries, 0);
+        assert_eq!(l.l1_clusters, 0);
+        assert_eq!(l.refcount_table_clusters, 1);
+        assert_eq!(l.refcount_blocks, 1);
+        assert_eq!(l.total_clusters, 3);
+        assert_eq!(l.refcount_table_offset, 65536);
+        assert_eq!(l.refcount_blocks_offset, 2 * 65536);
+        assert_eq!(l.l1_offset, 3 * 65536);
+        assert_eq!(l.data_offset, 3 * 65536);
+        check(&p(16, 0, 0, 0), &l);
+    }
+
+    #[test]
+    fn one_data_cluster() {
+        let params = p(16, 1 << 20, 1, 1);
+        let l = plan(16, 1 << 20, 1, 1).unwrap();
+        assert_eq!(l.l1_entries, 1);
+        assert_eq!(l.l1_clusters, 1);
+        assert_eq!(l.total_clusters, 1 + 1 + 1 + 1 + 1 + 1);
+        assert_eq!(l.l2_offset, 4 * 65536);
+        assert_eq!(l.data_offset, 5 * 65536);
+        check(&params, &l);
+    }
+
+    #[test]
+    fn full_l2_table_and_one_more() {
+        // 64 KiB clusters: 8192 entries per L2 table (spec line 534).
+        let cs = 65536u64;
+        let full = 8192u64;
+        let l = plan(16, full * cs, 1, full).unwrap();
+        assert_eq!(l.l1_entries, 1);
+        check(&p(16, full * cs, 1, full), &l);
+        // One more guest cluster needs a second L1 entry; one more data cluster needs a second L2 table.
+        let l = plan(16, (full + 1) * cs, 2, full + 1).unwrap();
+        assert_eq!(l.l1_entries, 2);
+        check(&p(16, (full + 1) * cs, 2, full + 1), &l);
+        assert_eq!(
+            plan(16, (full + 1) * cs, 1, full + 1),
+            Err(Error::Malformed(
+                "more data clusters than the L2 tables hold"
+            ))
+        );
+        assert_eq!(
+            plan(16, full * cs, 2, full),
+            Err(Error::Malformed("more L2 tables than L1 entries"))
+        );
+        // a partial last guest cluster still counts
+        assert_eq!(plan(16, full * cs + 1, 2, 1).unwrap().l1_entries, 2);
+    }
+
+    #[test]
+    fn small_clusters_need_a_multi_cluster_refcount_table() {
+        // 512-byte clusters: 256 refcounts per block, 64 table entries per table cluster.
+        // 16384 clusters fill 64 blocks, so a bit more needs a second table cluster.
+        let data = 20_000u64;
+        let l2 = data.div_ceil(64);
+        let params = p(9, l2 * 64 * 512, l2, data);
+        let l = Layout::plan(&params).unwrap();
+        assert!(l.refcount_table_clusters >= 2, "{l:?}");
+        check(&params, &l);
+        // the boundary: all of 40 table clusters worth of blocks
+        let data = 600_000u64;
+        let l2 = data.div_ceil(64);
+        let params = p(9, l2 * 64 * 512, l2, data);
+        let l = Layout::plan(&params).unwrap();
+        assert!(l.refcount_table_clusters >= 5, "{l:?}");
+        check(&params, &l);
+    }
+
+    #[test]
+    fn two_mib_clusters() {
+        let l = plan(21, 1 << 30, 1, 3).unwrap();
+        assert_eq!(l.cluster_size, 2 << 20);
+        assert_eq!(l.l1_entries, 1); // 512 guest clusters, 262144 entries per L2 table: one table covers it
+        check(&p(21, 1 << 30, 1, 3), &l);
+    }
+
+    #[test]
+    fn bad_cluster_bits() {
+        for bits in [0, 8, 22, 31, 32, 63, 64, u32::MAX] {
+            assert_eq!(
+                plan(bits, 0, 0, 0),
+                Err(Error::Malformed("cluster_bits")),
+                "{bits}"
+            );
+        }
+        assert!(plan(9, 0, 0, 0).is_ok());
+        assert!(plan(21, 0, 0, 0).is_ok());
+    }
+
+    #[test]
+    fn l1_cap_is_exact() {
+        // 512-byte clusters: 64 entries per L2 table, so guest size = l1_entries * 64 * 512.
+        let max = (32u64 << 20) / 8;
+        let ok = plan(9, max * 64 * 512, 0, 0).unwrap();
+        assert_eq!(ok.l1_entries, max);
+        assert_eq!(ok.l1_clusters, max * 8 / 512);
+        check(&p(9, max * 64 * 512, 0, 0), &ok);
+        assert_eq!(
+            plan(9, (max * 64 + 1) * 512, 0, 0),
+            Err(Error::TooLarge("L1 table above 32 MiB"))
+        );
+        assert_eq!(
+            plan(9, u64::MAX, 0, 0),
+            Err(Error::TooLarge("L1 table above 32 MiB"))
+        );
+    }
+
+    #[test]
+    fn file_length_boundary_at_2_pow_56() {
+        // With 2 MiB clusters, 2^56 bytes is 2^35 clusters. The L1 cap (4 Mi entries) lets the guest ask for more
+        // data than that, so the 2^56 limit is the binding one. Bisect for the largest data count that succeeds.
+        let cs = 1u64 << 21;
+        let l2_entries = cs / 8;
+        let try_data = |data: u64| {
+            let l2 = data.div_ceil(l2_entries);
+            plan(21, l2 * l2_entries * cs, l2, data)
+        };
+        let (mut lo, mut hi) = (0u64, 1u64 << 35);
+        assert!(try_data(lo).is_ok());
+        assert_eq!(
+            try_data(hi),
+            Err(Error::TooLarge("file length reaches 2^56 bytes"))
+        );
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if try_data(mid).is_ok() {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let ok = try_data(lo).unwrap();
+        assert!(ok.file_len() <= 1 << 56);
+        let params = p(
+            21,
+            lo.div_ceil(l2_entries) * l2_entries * cs,
+            lo.div_ceil(l2_entries),
+            lo,
+        );
+        check(&params, &ok);
+        assert_eq!(
+            try_data(hi),
+            Err(Error::TooLarge("file length reaches 2^56 bytes"))
+        );
+        // A file of exactly 2^56 bytes is allowed: some data count in the last stretch lands on it.
+        let exact = (lo.saturating_sub(4)..=lo)
+            .filter_map(|d| try_data(d).ok())
+            .find(|l| l.file_len() == 1 << 56);
+        assert!(
+            exact.is_some(),
+            "no plan of exactly 2^56 bytes near the limit"
+        );
+    }
+
+    #[test]
+    fn refcount_table_cap_is_not_reachable_through_params() {
+        // The L1 cap (4 Mi entries) bounds l2_tables and so data_clusters; the refcount table then needs about
+        // 2^20 blocks at most, under the 4 Mi block cap. Check the largest L1 at every size does not trip it.
+        for bits in 9..=21u32 {
+            let cs = 1u64 << bits;
+            let l1 = (32u64 << 20) / 8;
+            let l2_entries = cs / 8;
+            let r = plan(bits, l1 * l2_entries * cs, l1, l1 * l2_entries);
+            if let Err(e) = r {
+                assert_eq!(
+                    e,
+                    Error::TooLarge("file length reaches 2^56 bytes"),
+                    "{bits}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn overflow_is_an_error_not_a_panic() {
+        // data_clusters and l2_tables at u64::MAX with huge virtual size: caps trip, nothing overflows.
+        let r = plan(21, u64::MAX, u64::MAX, u64::MAX);
+        assert!(
+            matches!(r, Err(Error::Malformed(_) | Error::TooLarge(_))),
+            "{r:?}"
+        );
+        let r = plan(9, u64::MAX, 1, u64::MAX);
+        assert!(r.is_err());
+        // l2_tables * l2_entries overflows u64 but the L1 cap still decides first-or-after without panic
+        for bits in 9..=21 {
+            let _ = plan(bits, u64::MAX, u64::MAX, u64::MAX);
+            let _ = plan(bits, u64::MAX, 0, u64::MAX);
+            let _ = plan(bits, 0, 0, u64::MAX);
+        }
+        // sum overflow: base would exceed u64
+        assert_eq!(
+            plan(21, 0, 0, u64::MAX),
+            Err(Error::Malformed(
+                "more data clusters than the L2 tables hold"
+            ))
+        );
+        // The base sum overflows only through l1_clusters + l2_tables + data_clusters: data limited by l2_tables
+        // which is limited by l1_entries (< 2^22), so the checked_add paths are unreachable by construction; the
+        // file-length multiplication is the real overflow guard.
+        let r = plan(21, 1 << 62, 1 << 20, 1 << 36);
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn exhaustive_small_parameters() {
+        let mut plans = 0u32;
+        for bits in 9..=12u32 {
+            let cs = 1u64 << bits;
+            let l2_entries = cs / 8;
+            let limit: u64 = if bits == 9 { 40_000 } else { 6_000 };
+            for data in 0..=limit {
+                for extra_l2 in [0u64, 1] {
+                    let l2 = data.div_ceil(l2_entries) + extra_l2;
+                    for vsize in [l2 * l2_entries * cs, (l2 * l2_entries + 1) * cs] {
+                        let params = p(bits, vsize, l2, data);
+                        match Layout::plan(&params) {
+                            Ok(l) => {
+                                check(&params, &l);
+                                plans += 1;
+                            }
+                            Err(e) => panic!("{params:?} failed with {e:?}"),
+                        }
+                    }
+                }
+            }
+        }
+        assert!(plans > 100_000);
+    }
+
+    #[test]
+    fn matches_the_recorded_qemu_image() {
+        // tests/oracle/recorded/v3-4k.qcow2: 28 KiB, 4 KiB clusters, virtual size 256 KiB. qemu orders the parts
+        // differently, so compare counts: one L1 entry, one refcount table cluster, one refcount block, one L2
+        // table, and every one of the 7 clusters accounted for.
+        static IMAGE: &[u8] = include_bytes!("../tests/oracle/recorded/v3-4k.qcow2");
+        let h = Header::parse(IMAGE).unwrap();
+        let l = plan(h.cluster_bits, h.size, 1, 2).unwrap();
+        assert_eq!(l.l1_entries, u64::from(h.l1_size));
+        assert_eq!(
+            l.refcount_table_clusters,
+            u64::from(h.refcount_table_clusters)
+        );
+        assert_eq!(l.refcount_blocks, 1);
+        assert_eq!(l.file_len(), IMAGE.len() as u64);
+        check(&p(h.cluster_bits, h.size, 1, 2), &l);
     }
 }
