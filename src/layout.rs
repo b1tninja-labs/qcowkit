@@ -5,6 +5,7 @@
 //! refcount blocks must themselves be counted by the refcounts they hold, so the plan solves that fixed point.
 
 use crate::Error;
+use crate::refcount::{MAX_REFCOUNT_ORDER, entries_per_block};
 
 /// Smallest `cluster_bits`: spec line 41 ("Must not be less than 9").
 const MIN_CLUSTER_BITS: u32 = 9;
@@ -17,9 +18,6 @@ const MAX_REFCOUNT_TABLE_BYTES: u64 = 8 << 20;
 /// Bytes in a table entry: L1 entries, L2 entries and refcount table entries are each 64 bits (the `sizeof(uint64_t)` of the L2 formula,
 /// spec line 534; the entry layouts at lines 493-502 and 544-557).
 const ENTRY_SIZE: u64 = 8;
-/// Bits in a refcount entry: `refcount_order` 4 is 16 bits (spec lines 177-182: `refcount_bits = 1 << refcount_order`;
-/// the block formula is at line 484).
-const REFCOUNT_BITS: u64 = 16;
 /// Host offsets of metadata and clusters must stay below 2^56 (spec lines 469-471 and 524-525: 64 PB, 56 bits; L1 and
 /// L2 entries hold bits 9-55 of the offset, lines 550 and 591).
 const MAX_HOST_BYTES: u64 = 1 << 56;
@@ -87,7 +85,9 @@ impl Layout {
     /// # Errors
     /// As [`Layout::plan`], and [`Error::Malformed`] for a `refcount_order` above 6.
     pub fn plan_with_order(params: &Params, refcount_order: u32) -> Result<Self, Error> {
-        let _ = refcount_order; // the refcount width is built by the refcount-order piece
+        if refcount_order > MAX_REFCOUNT_ORDER {
+            return Err(Error::Malformed("refcount_order"));
+        }
         let bits = params.cluster_bits;
         if !(MIN_CLUSTER_BITS..=MAX_CLUSTER_BITS).contains(&bits) {
             return Err(Error::Malformed("cluster_bits"));
@@ -129,7 +129,8 @@ impl Layout {
 
         // Spec line 484: refcount_block_entries = cluster_size * 8 / refcount_bits, and the refcount table
         // holds one 8-byte pointer per block (lines 463-467 and 496-499), so t(b) = ceil(8 b / cluster_size) table clusters.
-        let per_block = cluster_size * 8 / REFCOUNT_BITS;
+        // The width is `1 << refcount_order` bits (lines 177-182); `entries_per_block` rejects an order above 6.
+        let per_block = entries_per_block(cluster_size, refcount_order)?;
         // Find the least b with b * per_block >= base + t(b) + b (every cluster, the refcount structures included,
         // has a refcount entry). Let g(b) = ceil((base + t(b) + b) / per_block); the answer is the least fixed
         // point g(b) = b.
@@ -137,8 +138,8 @@ impl Layout {
         // Termination. g is monotone nondecreasing, and b starts at 0 <= g(0). While b != g(b) the iteration
         // sets b to g(b) > b (by induction b <= the least fixed point, as g is monotone, so g(b) never jumps
         // past it), so b strictly increases and ends on the least fixed point, which is therefore also the
-        // minimal block count. A fixed point exists: per_block >= 256 (cluster_size >= 512), t(b) <= b / 64 + 1,
-        // so for b >= base / (per_block - 2) + 2 we get b * per_block - b - t(b) - base >= 0, i.e. g(b) <= b.
+        // minimal block count. A fixed point exists: per_block >= 64 (cluster_size >= 512 bytes of 8 bits each, at most 64 bits per
+        // entry), t(b) <= b / 64 + 1, so for b >= base / (per_block - 2) + 2 we get b * per_block - b - t(b) - base >= 0, i.e. g(b) <= b.
         // The loop is also bounded unconditionally: t(b) * cluster_size is checked against the 32 MiB cap on
         // every pass, so b <= 32 MiB / 8 = 4 Mi and the loop runs at most 4 Mi + 1 times. In fact it runs only
         // a handful of times: the first step is ceil(base / per_block) and each later step adds about 1/per_block
@@ -198,6 +199,7 @@ impl Layout {
 mod tests {
     use super::*;
     use crate::Header;
+    use alloc::vec::Vec;
 
     fn p(cluster_bits: u32, virtual_size: u64, l2_tables: u64, data_clusters: u64) -> Params {
         Params {
@@ -224,10 +226,16 @@ mod tests {
 
     /// Every invariant a plan has to satisfy for `params`.
     fn check(params: &Params, l: &Layout) {
+        check_order(params, l, 4);
+    }
+
+    /// As `check` for entries of `1 << order` bits. The per-block count is written out again here from spec line 481
+    /// (`cluster_size * 8 / refcount_bits`), independently of `entries_per_block`.
+    fn check_order(params: &Params, l: &Layout, order: u32) {
         let cs = 1u64 << params.cluster_bits;
         assert_eq!(l.cluster_size, cs);
         let l2_entries = cs / 8;
-        let entries_per_block = cs * 8 / 16;
+        let entries_per_block = cs * 8 / (1u64 << order);
         assert_eq!(
             l.l1_entries,
             params.virtual_size.div_ceil(cs).div_ceil(l2_entries)
@@ -539,6 +547,119 @@ mod tests {
             }
         }
         assert!(plans > 100_000);
+    }
+
+    #[test]
+    fn order_four_is_plan() {
+        for (bits, vs, l2, data) in [(9, 1 << 20, 3, 100), (16, 1 << 30, 1, 5000), (12, 0, 0, 0)] {
+            let params = p(bits, vs, l2, data);
+            assert_eq!(Layout::plan_with_order(&params, 4), Layout::plan(&params));
+        }
+    }
+
+    #[test]
+    fn bad_refcount_orders_are_malformed() {
+        let params = p(16, 0, 0, 0);
+        for order in [7u32, 8, 63, u32::MAX] {
+            assert_eq!(
+                Layout::plan_with_order(&params, order),
+                Err(Error::Malformed("refcount_order")),
+                "{order}"
+            );
+        }
+        // the order is checked before anything else
+        assert_eq!(
+            Layout::plan_with_order(&p(0, 0, 0, 0), 7),
+            Err(Error::Malformed("refcount_order"))
+        );
+        for order in 0..=6 {
+            assert!(Layout::plan_with_order(&params, order).is_ok());
+        }
+    }
+
+    #[test]
+    fn narrow_entries_need_fewer_blocks_and_wide_entries_more() {
+        // 512 byte clusters, 1000 data clusters: 64-bit entries hold 64 per block, 1-bit entries 4096.
+        let params = p(9, 1000 * 512, 16, 1000);
+        let blocks: Vec<u64> = (0..=6)
+            .map(|o| Layout::plan_with_order(&params, o).unwrap().refcount_blocks)
+            .collect();
+        assert_eq!(blocks[0], 1);
+        assert!(blocks.windows(2).all(|w| w[0] <= w[1]), "{blocks:?}");
+        assert!(blocks[6] > 16, "{blocks:?}");
+        for (o, &b) in (0u32..).zip(blocks.iter()) {
+            let l = Layout::plan_with_order(&params, o).unwrap();
+            check_order(&params, &l, o);
+            assert_eq!(l.refcount_blocks, b);
+        }
+    }
+
+    #[test]
+    fn exhaustive_small_parameters_every_order() {
+        let mut plans = 0u32;
+        for order in 0..=6u32 {
+            for bits in 9..=11u32 {
+                let cs = 1u64 << bits;
+                let l2_entries = cs / 8;
+                let limit: u64 = if bits == 9 { 12_000 } else { 3_000 };
+                for data in (0..=limit).step_by(if order == 6 && bits == 9 { 1 } else { 3 }) {
+                    for extra_l2 in [0u64, 1] {
+                        let l2 = data.div_ceil(l2_entries) + extra_l2;
+                        for vsize in [l2 * l2_entries * cs, (l2 * l2_entries + 1) * cs] {
+                            let params = p(bits, vsize, l2, data);
+                            let l = Layout::plan_with_order(&params, order)
+                                .unwrap_or_else(|e| panic!("{order} {params:?}: {e:?}"));
+                            check_order(&params, &l, order);
+                            plans += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(plans > 50_000);
+    }
+
+    #[test]
+    fn block_count_steps_exactly_at_the_boundary_for_every_order() {
+        // Bisect, per order, the first data count that needs a second refcount block (no L1/L2 beyond what the
+        // data needs): the count with one block fits `per_block` clusters exactly, written out from spec line 481.
+        for order in 0..=6u32 {
+            let cs = 512u64;
+            let per = (cs * 8) >> order;
+            let at = |data: u64| {
+                let l2 = data.div_ceil(64);
+                Layout::plan_with_order(&p(9, l2 * 64 * cs, l2, data), order).unwrap()
+            };
+            let mut data = 0;
+            while at(data).refcount_blocks == 1 {
+                data += 1;
+            }
+            // The last one-block plan filled its block exactly; one more cluster of data overflowed it.
+            let last = at(data - 1);
+            assert_eq!(last.refcount_blocks, 1, "{order}");
+            assert!(last.total_clusters <= per, "{order}");
+            assert!(at(data).total_clusters > per, "{order}");
+        }
+    }
+
+    #[test]
+    fn caps_still_apply_for_every_order() {
+        // 512 byte clusters at the L1 cap: 64-bit refcounts need far more table than 8 MB allows.
+        let l1 = (32u64 << 20) / 8;
+        let params = p(9, l1 * 64 * 512, l1, l1 * 64);
+        assert_eq!(
+            Layout::plan_with_order(&params, 6),
+            Err(Error::TooLarge("refcount table above 8 MB"))
+        );
+        // The 2^56 file cap: with 2 MiB clusters the data count that breaks it is the same for every order.
+        let cs = 1u64 << 21;
+        let l2_entries = cs / 8;
+        let data = 1u64 << 35;
+        let l2 = data.div_ceil(l2_entries);
+        for order in 0..=6 {
+            let r = Layout::plan_with_order(&p(21, l2 * l2_entries * cs, l2, data), order);
+            assert!(matches!(r, Err(Error::TooLarge(_))), "{order}: {r:?}");
+        }
     }
 
     #[test]
