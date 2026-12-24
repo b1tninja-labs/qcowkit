@@ -83,3 +83,21 @@ snapshot, encryption, extended L2 and compression sections are read but the firs
 
 Checked against the oracle fixtures: the `zero` image's `map` output (`present: true, zero: true`) agrees with the
 standard cluster descriptor's zero flag at lines 580-587.
+
+## Readings where the specification is silent (qcow2.read, 2026-12-23)
+
+Choices made and tested; none is stated by the spec, so none is a conformance claim.
+
+- Dirty bit (incompatible bit 0): accepted, since the read path does not use refcounts. Corrupt bit (bit 1): refused.
+- `crypt_method` above 2: Malformed. `l1_size` 0: accepted. Header padding (bytes 105 to `header_length`) is not required to be zero.
+- Caps (crate choices): cluster_bits at most 21 (the spec's note on QEMU's 2 MB limit, lines 43-45), L1 table and refcount table
+  at most 32 MiB each (L1 from the note at lines 53-54; the refcount cap reuses the figure, the spec's own 8 MB note at
+  lines 474-479 is not used), strings in extensions at most 1023 bytes.
+- Extensions: no terminator is tolerated (the area ends at the first cluster's end); a repeated known extension type is
+  Malformed (lines 272-273); the backing name must lie after the extension area.
+- Mapping: an L1 index at or past `l1_size` is Malformed (the spec is silent; QEMU may read it as unallocated, not
+  verified); a Standard cluster needs only its first byte inside the source and a short tail reads as zeros (qemu-img can
+  leave the file short); offset 0 with bit 63 set is Malformed (lines 593-595 allow it only with an external data file);
+  a zero-flag cluster's host offset must still be cluster-aligned.
+- The autoclear text at lines 166-167 says "incompatible feature bit 1" for external data, but the incompatible list
+  (lines 109-119) puts it at bit 2; the list is followed.
