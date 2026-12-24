@@ -148,3 +148,16 @@ verified that the `@v11.1.4` form of the ref resolves.
   clusters give `Unsupported` and extended L2 is refused on open, as designed.
 - `qemu-img check` keys relied on: exit status, `check-errors`, `corruptions` and `leaks` (absent counts as 0),
   `format`, `allocated-clusters` (absent when 0). `info`: top-level `format`, `virtual-size`, `cluster-size`.
+
+## Write options (2026-12-23)
+
+- Backing file: the name goes directly after the extension area (terminated by the type-0 extension), with no null byte;
+  `backing_file_offset` points at it. The format extension is optional. qemu 11.1.4 reports `backing-filename` and
+  `backing-filename-format` for the result. An empty format string is allowed (the spec is silent).
+- Zero clusters: qemu stores a plain zero cluster as L2 entry `0x1` (bit 0 only) and a zero cluster that kept a host
+  cluster as `offset | 1 | 1<<63`; `l2_zero_entry` produces both. With a backing file every all-zero source cluster is
+  written as `0x1`, otherwise it would read the backing file.
+- Refcount widths: sub-byte entries are packed least significant bit first; 21 `qemu-img`-made images (widths 1 to 64
+  bits, three cluster sizes) matched `fill_block` byte for byte.
+- These pieces were written from the raw copy `D:\reference\qcow2\qcow2.rst` (read directly on the owner's say-so), so
+  their comments cite raw line numbers, not `qemuspecs:qcow2@...` refs.

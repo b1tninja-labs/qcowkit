@@ -5,7 +5,7 @@
 //! asserting; a skip is not a pass and no assertion is faked. `qemu-img` is only ever run on files under a scratch
 //! directory below the system temp directory, which each test deletes.
 
-use qcowkit::{ClusterKind, Error, Image, convert};
+use qcowkit::{Backing, ClusterKind, Error, Image, Options, ZeroClusters, convert, convert_with};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -397,6 +397,196 @@ fn skips_when_qemu_img_is_absent() {
     assert_eq!(top_level(json, "virtual-size").as_deref(), Some("262144"));
     assert_eq!(top_level(json, "format").as_deref(), Some("qcow2"));
     assert_eq!(top_level(json, "leaks"), None);
+}
+
+/// Our qcow2 for `raw` written with `opts` to `path`.
+fn write_with(raw: &[u8], opts: &Options<'_>, path: &Path) {
+    let mut sink = VecSink::default();
+    convert_with(raw, opts, &mut sink).expect("convert_with");
+    fs::write(path, &sink.0).expect("write image");
+}
+
+/// `qemu-img check` must exit 0 and report no errors, corruptions or leaks.
+fn assert_clean(qemu: &Tool, file: &Path, what: &str) {
+    let o = qemu
+        .output(&["check", "--output=json", &qemu.path(file)])
+        .expect("start qemu-img check");
+    let json = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(
+        o.status.success(),
+        "check failed for {what}: {}\n{json}\n{}",
+        o.status,
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(
+        top_level(&json, "check-errors").as_deref(),
+        Some("0"),
+        "{what}\n{json}"
+    );
+    for key in ["corruptions", "leaks"] {
+        assert!(
+            matches!(top_level(&json, key).as_deref(), None | Some("0")),
+            "{key} for {what}\n{json}"
+        );
+    }
+}
+
+/// `qemu-img convert -O raw` of `file` (backing file resolved by qemu), read back.
+fn qemu_raw(qemu: &Tool, dir: &Scratch, file: &Path, name: &str) -> Vec<u8> {
+    let out = dir.file(name);
+    qemu.run(&[
+        "convert",
+        "-f",
+        "qcow2",
+        "-O",
+        "raw",
+        &qemu.path(file),
+        &qemu.path(&out),
+    ]);
+    fs::read(&out).expect("read converted raw")
+}
+
+/// A source with data, zero clusters between and at the end, and an unaligned length.
+fn zeroish(cs: usize) -> Vec<u8> {
+    let mut v = bytes(11, cs * 6 + 100);
+    v[cs..2 * cs].fill(0);
+    v[3 * cs..5 * cs].fill(0);
+    let len = v.len();
+    v[len - 100..].fill(0);
+    v
+}
+
+#[test]
+fn every_refcount_width_is_accepted_by_qemu_img() {
+    let Some(qemu) = tool_or_skip("every_refcount_width_is_accepted_by_qemu_img", "qemu-img")
+    else {
+        return;
+    };
+    let dir = Scratch::new("refcount");
+    for bits in [9u32, 12, 16] {
+        let cs = 1usize << bits;
+        for order in 0..=6u32 {
+            for (name, raw) in raw_images(cs) {
+                let what = format!("{name} cluster_bits={bits} refcount_order={order}");
+                let file = dir.file(&format!("{name}-{bits}-{order}.qcow2"));
+                write_with(
+                    &raw,
+                    &Options {
+                        refcount_order: order,
+                        ..Options::new(bits)
+                    },
+                    &file,
+                );
+                assert_clean(&qemu, &file, &what);
+                let info = qemu.run(&["info", "--output=json", &qemu.path(&file)]);
+                assert!(
+                    info.contains(&format!("\"refcount-bits\": {}", 1u32 << order)),
+                    "{what}\n{info}"
+                );
+                assert_eq!(
+                    qemu_raw(&qemu, &dir, &file, "r.raw"),
+                    padded(&raw),
+                    "{what}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn explicit_zero_clusters_are_recorded_and_read_as_zero_by_qemu() {
+    let Some(qemu) = tool_or_skip(
+        "explicit_zero_clusters_are_recorded_and_read_as_zero_by_qemu",
+        "qemu-img",
+    ) else {
+        return;
+    };
+    let dir = Scratch::new("zeroflag");
+    for bits in [9u32, 12, 16] {
+        let cs = 1usize << bits;
+        let raw = zeroish(cs);
+        let file = dir.file(&format!("z-{bits}.qcow2"));
+        let opts = Options {
+            zero_clusters: ZeroClusters::Flag,
+            ..Options::new(bits)
+        };
+        write_with(&raw, &opts, &file);
+        assert_clean(&qemu, &file, &format!("flagged zeros cluster_bits={bits}"));
+        assert_eq!(
+            qemu_raw(&qemu, &dir, &file, "z.raw"),
+            padded(&raw),
+            "cluster_bits={bits}"
+        );
+        // qemu must see the zero clusters as zero (not merely unallocated): map reports them with zero:true.
+        let map = qemu.run(&["map", "--output=json", &qemu.path(&file)]);
+        assert!(
+            map.contains("\"zero\": true"),
+            "no zero extent in map for cluster_bits={bits}\n{map}"
+        );
+        // Omitting them records nothing, so the same source maps fewer zero extents or none at all.
+        let plain = dir.file(&format!("p-{bits}.qcow2"));
+        write_with(&raw, &Options::new(bits), &plain);
+        let map_plain = qemu.run(&["map", "--output=json", &qemu.path(&plain)]);
+        assert_ne!(
+            map, map_plain,
+            "the Flag option changed nothing for cluster_bits={bits}"
+        );
+        // Our own reader agrees with qemu about the flagged image.
+        let mut sink = VecSink::default();
+        convert_with(&raw[..], &opts, &mut sink).unwrap();
+        let img = Image::open(&sink.0[..]).expect("open");
+        let first_zero = img.map_cluster(cs as u64).expect("map");
+        assert_eq!(first_zero, ClusterKind::Zero, "cluster_bits={bits}");
+    }
+}
+
+#[test]
+fn a_backing_file_is_recorded_and_zero_clusters_do_not_show_it_through() {
+    let Some(qemu) = tool_or_skip(
+        "a_backing_file_is_recorded_and_zero_clusters_do_not_show_it_through",
+        "qemu-img",
+    ) else {
+        return;
+    };
+    let dir = Scratch::new("backing");
+    for bits in [9u32, 12, 16] {
+        let cs = 1usize << bits;
+        let raw = zeroish(cs);
+        // A base whose every byte is nonzero: anything read through from it is visible.
+        fs::write(dir.file("base.img"), vec![0xeeu8; padded(&raw).len()]).expect("write base");
+        for format in [Some(&b"raw"[..]), None] {
+            let file = dir.file(&format!("o-{bits}.qcow2"));
+            let opts = Options {
+                backing: Some(Backing {
+                    name: b"base.img",
+                    format,
+                }),
+                ..Options::new(bits)
+            };
+            write_with(&raw, &opts, &file);
+            let what = format!("cluster_bits={bits} format={format:?}");
+            assert_clean(&qemu, &file, &what);
+            let info = qemu.run(&["info", "--output=json", &qemu.path(&file)]);
+            assert_eq!(
+                top_level(&info, "backing-filename").as_deref(),
+                Some("base.img"),
+                "{what}\n{info}"
+            );
+            if format.is_some() {
+                assert_eq!(
+                    top_level(&info, "backing-filename-format").as_deref(),
+                    Some("raw"),
+                    "{what}\n{info}"
+                );
+            }
+            // Zero clusters of the source stay zero: the backing file's 0xee must not show through.
+            assert_eq!(
+                qemu_raw(&qemu, &dir, &file, "b.raw"),
+                padded(&raw),
+                "{what}"
+            );
+        }
+    }
 }
 
 /// A raw source with data, zero runs, and a lone byte, `len` bytes long.

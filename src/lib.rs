@@ -20,13 +20,14 @@ pub mod source;
 pub mod writer;
 pub mod zero;
 
+pub use backing::Backing;
 pub use error::Error;
 pub use header::Header;
 pub use layout::{Layout, Params};
 pub use mapping::{ClusterKind, Image};
 pub use sink::ByteSink;
 pub use source::ByteSource;
-pub use writer::convert;
+pub use writer::{Options, ZeroClusters, convert, convert_with};
 
 /// The name of this crate, as Cargo knows it.
 #[must_use]
