@@ -135,3 +135,16 @@ verified that the `@v11.1.4` form of the ref resolves.
   the reader consumes neither bit. Header padding is not required to be zero.
 - The writer review ran 88 images (cluster_bits 9, 12 and 16; sizes at every cluster and L2 boundary, the empty image,
   a multi-refcount-block image) through `qemu-img check` 11.1.4: no error, leak or corruption.
+
+## Oracle findings (2026-12-23, qemu-img 11.1.4)
+
+- **Virtual size is kept in 512-byte sectors.** An image whose `size` header field is not a multiple of 512 loses its
+  tail in qemu (`info` reports the size rounded down: a 1-byte source gave 0, a 513-byte source gave 512), although the
+  spec calls the field a size in bytes (line 50-51). `qemu-img convert` from a raw source rounds up instead. The writer
+  now rounds the stored size up to a whole sector and the bytes past the source read as zeros. Our reader still gives
+  the exact byte size the header holds.
+- Reading qemu's own images (compat 0.10 and 1.1; cluster sizes 512, 4096, 65536; zero-flag and unallocated clusters;
+  lazy refcounts with 64-bit refcounts) through `Image` matches `qemu-img convert -O raw` byte for byte. Compressed
+  clusters give `Unsupported` and extended L2 is refused on open, as designed.
+- `qemu-img check` keys relied on: exit status, `check-errors`, `corruptions` and `leaks` (absent counts as 0),
+  `format`, `allocated-clusters` (absent when 0). `info`: top-level `format`, `virtual-size`, `cluster-size`.

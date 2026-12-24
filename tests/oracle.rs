@@ -224,10 +224,17 @@ fn nonzero_clusters(raw: &[u8], cs: usize) -> usize {
     raw.chunks(cs).filter(|c| c.iter().any(|&b| b != 0)).count()
 }
 
-/// qemu keeps the virtual size in 512-byte sectors and drops a partial last sector (FINDING, see
-/// `unaligned_virtual_size_survives_qemu_convert`): this is what `qemu-img` reports for a source of `n` bytes.
+/// qemu keeps the virtual size in 512-byte sectors, so the writer rounds the size it stores up to a whole sector (as
+/// `qemu-img convert` does): this is the virtual size `qemu-img` reports for a source of `n` bytes.
 fn qemu_visible_len(n: usize) -> usize {
-    n & !511
+    n.div_ceil(512) * 512
+}
+
+/// `raw` zero padded to the virtual size qemu reports.
+fn padded(raw: &[u8]) -> Vec<u8> {
+    let mut v = raw.to_vec();
+    v.resize(qemu_visible_len(raw.len()), 0);
+    v
 }
 
 /// Our qcow2 for `raw` with clusters of `1 << bits`, written to `path`.
@@ -329,7 +336,8 @@ fn qcow2_round_trips_through_qemu_img_convert() {
                 &qemu.path(&back),
             ]);
             let got = fs::read(&back).expect("read converted raw");
-            let raw = &raw[..qemu_visible_len(raw.len())];
+            let expected = padded(&raw);
+            let raw = &expected[..];
             if got.len() != raw.len() {
                 let info = qemu.run(&["info", "--output=json", &qemu.path(&file)]);
                 failures.push(format!(
@@ -350,7 +358,6 @@ fn qcow2_round_trips_through_qemu_img_convert() {
 }
 
 #[test]
-#[ignore = "FINDING oracle.qemu-img: the writer stores a virtual size that is not a multiple of 512; qemu truncates it"]
 fn unaligned_virtual_size_survives_qemu_convert() {
     let Some(qemu) = tool_or_skip("unaligned_virtual_size_survives_qemu_convert", "qemu-img")
     else {
@@ -370,9 +377,10 @@ fn unaligned_virtual_size_survives_qemu_convert() {
         &qemu.path(&file),
         &qemu.path(&back),
     ]);
+    // The writer rounds the size up to a whole sector, as qemu-img convert does for a raw source.
     assert_eq!(
         fs::read(&back).unwrap(),
-        raw,
+        padded(&raw),
         "513-byte source, cluster_bits=9"
     );
 }

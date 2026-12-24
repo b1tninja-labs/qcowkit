@@ -51,7 +51,8 @@ fn raw_to_qcow2_round_trips() {
                     "{name} {size} {cluster_bits}: whole clusters"
                 );
                 let img = Image::open(&out[..]).unwrap_or_else(|e| panic!("{name} {size}: {e}"));
-                assert_eq!(img.header().size, size as u64);
+                // The stored size is rounded up to a whole 512-byte sector, as qemu keeps it.
+                assert_eq!(img.header().size, size.next_multiple_of(512) as u64);
                 assert_eq!(img.header().cluster_size(), cs as u64);
                 assert_eq!(
                     read_all(&img, size),
