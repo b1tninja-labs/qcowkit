@@ -1,4 +1,22 @@
-//! Sans-I/O reader and writer for qcow2 disk images
+//! Sans-I/O reader and writer for qcow2 disk images.
+//!
+//! The caller supplies bytes through [`ByteSource`]; the crate never opens a file, reads a clock or draws randomness.
+//! Hostile input fails with an [`Error`], never an abort or an unbounded allocation. The first release refuses
+//! compression, encryption, extended L2 entries, external data files and snapshots (ROADMAP D3).
+#![no_std]
+
+extern crate alloc;
+
+pub mod error;
+pub mod ext;
+pub mod header;
+pub mod mapping;
+pub mod source;
+
+pub use error::Error;
+pub use header::Header;
+pub use mapping::{ClusterKind, Image};
+pub use source::ByteSource;
 
 /// The name of this crate, as Cargo knows it.
 #[must_use]
