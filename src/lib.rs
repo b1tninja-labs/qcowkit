@@ -7,15 +7,20 @@
 
 extern crate alloc;
 
+pub mod encode;
 pub mod error;
 pub mod ext;
 pub mod header;
+pub mod layout;
 pub mod mapping;
+pub mod sink;
 pub mod source;
 
 pub use error::Error;
 pub use header::Header;
+pub use layout::{Layout, Params};
 pub use mapping::{ClusterKind, Image};
+pub use sink::ByteSink;
 pub use source::ByteSource;
 
 /// The name of this crate, as Cargo knows it.
