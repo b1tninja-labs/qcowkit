@@ -101,3 +101,23 @@ Choices made and tested; none is stated by the spec, so none is a conformance cl
   a zero-flag cluster's host offset must still be cluster-aligned.
 - The autoclear text at lines 166-167 says "incompatible feature bit 1" for external data, but the incompatible list
   (lines 109-119) puts it at bit 2; the list is followed.
+
+## Update 2026-12-23: `primarysource` now serves the specification
+
+`qemuspecs` serves the document `qcow2` (a search returns refs of the form `qemuspecs:qcow2@88504569ca0b§10`, the
+v11.2.0 pin, whose bytes the other session reports are identical to v11.1.4; its sha256 matches the file recorded
+above). Section numbers there are the `qemuspecs` sections (for example §1 Header, §10 Host cluster management), not
+the printed numbers; the line-range anchors above remain the citation until each is mapped to a ref. I have not
+verified that the `@v11.1.4` form of the ref resolves.
+
+## Readings for `qcow2.write`
+
+- Layout (ours, not qemu's): header cluster, refcount table, refcount blocks, L1, allocated L2 tables, data clusters.
+  Any order is valid; every cluster has a refcount of exactly 1, including the table and block clusters.
+- 16-bit refcounts (`refcount_order` 4) only; version 3, `header_length` 104 (qemu writes 112 with a compression type byte
+  and padding); no features, extensions, backing file, snapshots or encryption.
+- All-zero clusters are not allocated, so they read as zeros through the unallocated path (lines 619-622); the zero flag
+  (lines 580-587) is not written.
+- Refcount table entries carry no flag bits (lines 492-498), so an offset of 2^56 or above is accepted there but not in L1 and
+  L2 entries (bits 9-55).
+- The file is capped below 2^56 bytes (lines 469-471, 524-525).

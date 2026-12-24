@@ -15,6 +15,7 @@ pub mod layout;
 pub mod mapping;
 pub mod sink;
 pub mod source;
+pub mod writer;
 
 pub use error::Error;
 pub use header::Header;
@@ -22,6 +23,7 @@ pub use layout::{Layout, Params};
 pub use mapping::{ClusterKind, Image};
 pub use sink::ByteSink;
 pub use source::ByteSource;
+pub use writer::convert;
 
 /// The name of this crate, as Cargo knows it.
 #[must_use]

@@ -1,4 +1,7 @@
-//! Tests for the `qcow2.write` row of ROADMAP.md: one module per area, each owned by one file.
+//! Tests for the `qcow2.write` row of ROADMAP.md: one module per area.
+
+#![allow(clippy::cast_possible_truncation, clippy::type_complexity)]
 
 mod round_trip;
+mod util;
 mod zero;
