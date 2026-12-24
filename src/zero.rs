@@ -1,4 +1,4 @@
-//! Explicit zero clusters (`qcow2.write`; spec lines 580-587 and 619-622 of `qcow2.rst`): the zero flag of the standard
+//! Explicit zero clusters (`qcow2.write`; `qemuspecs:qcow2@v11.1.4§11`; line numbers below are those of `qcow2.rst` at v11.1.4): the zero flag of the standard
 //! cluster descriptor, needed when a backing file exists (an unallocated cluster would read the backing file) or when a
 //! caller wants zero clusters recorded rather than omitted.
 

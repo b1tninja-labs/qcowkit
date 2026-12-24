@@ -104,9 +104,9 @@ Choices made and tested; none is stated by the spec, so none is a conformance cl
 
 ## Update 2026-12-23: `primarysource` now serves the specification
 
-`qemuspecs` serves the document `qcow2` (a search returns refs of the form `qemuspecs:qcow2@88504569ca0b�10`, the
+`qemuspecs` serves the document `qcow2` (a search returns refs of the form `qemuspecs:qcow2@88504569ca0b§10`, the
 v11.2.0 pin, whose bytes the other session reports are identical to v11.1.4; its sha256 matches the file recorded
-above). Section numbers there are the `qemuspecs` sections (for example �1 Header, �10 Host cluster management), not
+above). Section numbers there are the `qemuspecs` sections (for example §1 Header, §10 Host cluster management), not
 the printed numbers; the line-range anchors above remain the citation until each is mapped to a ref. I have not
 verified that the `@v11.1.4` form of the ref resolves.
 
@@ -160,4 +160,29 @@ verified that the `@v11.1.4` form of the ref resolves.
 - Refcount widths: sub-byte entries are packed least significant bit first; 21 `qemu-img`-made images (widths 1 to 64
   bits, three cluster sizes) matched `fill_block` byte for byte.
 - These pieces were written from the raw copy `D:\reference\qcow2\qcow2.rst` (read directly on the owner's say-so), so
-  their comments cite raw line numbers, not `qemuspecs:qcow2@...` refs.
+  their comments cite raw line numbers; since 2026-12-24 the module docs also cite `qemuspecs:qcow2@v11.1.4` sections (map below).
+
+## Anchors through the qemuspecs tools (2026-12-24)
+
+`qemuspecs:qcow2@v11.1.4` (commit d82d18399754, the same tag as the raw copy; imported into primarysource 2026-12-24) is
+the spec as served by the MCP tools. Its sections map to the line numbers cited in the code comments, which are lines of
+`qcow2.rst` at that tag. The code was first written against the raw copy; the section heading lines below were
+recomputed from it, and `§10` was re-read through `qemuspecs_read` and matches (the 8 MB refcount table note, the
+refcount formula, the table entry and block entry bit layouts). Sections other than `§10` were mapped by heading
+position only and not re-read through the tool.
+
+| Lines | Ref | Section |
+|---|---|---|
+| 2-13 | `qemuspecs:qcow2@v11.1.4§0` | Qcow2 Image File Format (big endian, 8-byte entries) |
+| 14-190 | `§1` | Header |
+| 191-238 | `§2` | Additional fields (version 3 and higher) |
+| 239-248 | `§3` | Header padding |
+| 249-282 | `§4` | Header extensions (types, padding, terminator, backing name placement) |
+| 283-293 | `§5` | String header extensions (backing format name) |
+| 453-510 | `§10` | Host cluster management (refcount table and blocks) |
+| 511-623 | `§11` | Cluster mapping (L1, L2, standard and zero descriptors) |
+| 624-678 | `§12` | Extended L2 entries (refused) |
+| 679-754 | `§13` | Snapshots (refused) |
+
+To cite a line, find its row, then read the section with `qemuspecs_read` and `¶n` for the block. The `@v11.1.4` form
+resolves now that the tag is imported; a bare `qemuspecs:qcow2` reads the default pin, v11.2.0.

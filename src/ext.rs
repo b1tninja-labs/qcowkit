@@ -1,4 +1,4 @@
-//! Header extensions and the backing file name (`qcow2.read`; spec lines 249-291).
+//! Header extensions and the backing file name (`qcow2.read`; `qemuspecs:qcow2@v11.1.4§4` and `§5`; line numbers below are those of `qcow2.rst` at v11.1.4).
 
 use crate::{ByteSource, Error, Header};
 use alloc::vec;

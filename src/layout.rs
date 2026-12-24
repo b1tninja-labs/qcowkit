@@ -1,4 +1,4 @@
-//! File layout planning for `qcow2.write` (spec lines 453-622 of `qcow2.rst`, see `docs/sources.md`).
+//! File layout planning for `qcow2.write` (`qemuspecs:qcow2@v11.1.4§10` and `§11`; line numbers below are those of `qcow2.rst` at v11.1.4, see `docs/sources.md`).
 //!
 //! The planner is a pure function of a few counts. The file is, in order and each part cluster aligned: the header
 //! cluster, the refcount table, the refcount blocks, the L1 table, the allocated L2 tables, then the data clusters. The

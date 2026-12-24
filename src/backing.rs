@@ -1,4 +1,4 @@
-//! The first cluster of an image with a backing file (`qcow2.write`; spec lines 25-37 and 249-291 of `qcow2.rst`):
+//! The first cluster of an image with a backing file (`qcow2.write`; `qemuspecs:qcow2@v11.1.4§1` for the header fields and `§4`/`§5` for the extensions; line numbers below are those of `qcow2.rst` at v11.1.4, mapped to sections in `docs/sources.md`):
 //! the header, the header extensions and the backing file name that follows them.
 
 use crate::encode::header_v3;

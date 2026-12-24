@@ -1,4 +1,4 @@
-//! L1 and L2 lookup and reads (`qcow2.read`; spec lines 511-622).
+//! L1 and L2 lookup and reads (`qcow2.read`; `qemuspecs:qcow2@v11.1.4§11`; line numbers below are those of `qcow2.rst` at v11.1.4).
 
 use crate::{ByteSource, Error, Header};
 

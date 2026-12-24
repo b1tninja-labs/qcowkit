@@ -1,4 +1,4 @@
-//! Refcount block entry widths other than 16 bits (`qcow2.write`; spec lines 177-182 and 453-509 of `qcow2.rst`):
+//! Refcount block entry widths other than 16 bits (`qcow2.write`; `qemuspecs:qcow2@v11.1.4§1` for `refcount_order` and `§10` for the table and blocks; line numbers below are those of `qcow2.rst` at v11.1.4):
 //! `refcount_order` 0 to 6 means 1, 2, 4, 8, 16, 32 or 64 bit entries.
 
 use crate::Error;

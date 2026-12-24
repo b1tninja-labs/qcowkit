@@ -1,4 +1,4 @@
-//! The fixed header (`qcow2.read`; spec lines 14-246 of `qcow2.rst`, see `docs/sources.md`).
+//! The fixed header (`qcow2.read`; `qemuspecs:qcow2@v11.1.4§1`, `§2` and `§3`; line numbers below are those of `qcow2.rst` at v11.1.4, see `docs/sources.md`).
 
 use crate::{ByteSource, Error};
 
