@@ -7,15 +7,18 @@
 
 extern crate alloc;
 
+pub mod backing;
 pub mod encode;
 pub mod error;
 pub mod ext;
 pub mod header;
 pub mod layout;
 pub mod mapping;
+pub mod refcount;
 pub mod sink;
 pub mod source;
 pub mod writer;
+pub mod zero;
 
 pub use error::Error;
 pub use header::Header;

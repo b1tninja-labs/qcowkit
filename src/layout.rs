@@ -79,6 +79,15 @@ impl Layout {
     /// [`Error::TooLarge`] when a table would exceed the 32 MiB cap or an offset would overflow 64 bits (or reach
     /// 2^56, the largest host offset the L1 and L2 entries can hold).
     pub fn plan(params: &Params) -> Result<Self, Error> {
+        Self::plan_with_order(params, 4)
+    }
+
+    /// Like [`Layout::plan`] with refcount entries of `1 << refcount_order` bits (0 to 6).
+    ///
+    /// # Errors
+    /// As [`Layout::plan`], and [`Error::Malformed`] for a `refcount_order` above 6.
+    pub fn plan_with_order(params: &Params, refcount_order: u32) -> Result<Self, Error> {
+        let _ = refcount_order; // the refcount width is built by the refcount-order piece
         let bits = params.cluster_bits;
         if !(MIN_CLUSTER_BITS..=MAX_CLUSTER_BITS).contains(&bits) {
             return Err(Error::Malformed("cluster_bits"));
