@@ -58,3 +58,28 @@ Findings: `corrupt-refcount` gives `check-errors` 7 and `corruptions` 1 with a "
 message (`corrupt-refcount.check.err`). The first `zero` fixture, written with `qemu-img write`, which does not exist,
 was an all-unallocated image. It is now built with `qemu-io` (`write -P`, then `write -z`): `map` shows clusters 0 and 2
 as `present: true, zero: true, data: false` (explicit zero-flag L2 entries) and cluster 1 unallocated, `check` is clean.
+
+## Update 2026-12-23: the specification was read (raw file, owner's instruction)
+
+`primarysource` still does not serve qcow2 (`qemuspecs` covers `docs/specs` only; importing `docs/interop` needs a
+fetch the owner has not approved). On 2026-12-23 the owner told this session in chat to read the raw file directly, so
+`D:\reference\qcow2\qcow2.rst` (sha256 above, tag v11.1.4) was read **raw**, lines 1 to 840, up to the start of the
+bitmap directory. Anchors below are line ranges of that file; replace them with `primarysource` refs once imported.
+
+| Topic | Lines | What the rows may now rely on (read, not recalled) |
+|---|---|---|
+| Byte order, clusters | 5-12 | everything is big endian; the cluster is the unit of allocation |
+| Header v2 and v3 | 14-188 | fields at fixed byte offsets 0 to 103; v2 header is exactly 72 bytes; v3 at least 104 and a multiple of 8; version 2 or 3; `cluster_bits` at least 9 (at least 14 with extended L2); `backing_file_size` at most 1023; `refcount_order` at most 6, assumed 4 for v2; unknown incompatible feature bit means refuse |
+| Additional v3 fields, padding | 191-246 | `compression_type` at 104, present only when `header_length` exceeds the offset; zero equals absent |
+| Header extensions | 249-291 | type, length, data, padding to 8; terminator type 0; unknown types are skipped; backing format name, feature table, bitmaps, encryption pointer, external data file name; the backing file name sits after the extensions in the first cluster |
+| Refcount tables | 453-509 | two levels, blocks one cluster; table entry bits 9-63 are the offset, zero means unallocated; block entry width `1 << refcount_order` |
+| L1 and L2 mapping | 511-622 | `l2_entries = cluster_size / 8`; L1 entry bits 9-55; L2 bit 62 compressed, bit 63 copied flag; standard descriptor bit 0 is the zero flag (always 0 in v2 and with extended L2), bits 9-55 the host offset, offset 0 with bit 63 clear is unallocated; compressed descriptor `x = 62 - (cluster_bits - 8)`; unallocated reads the backing file, else zeros |
+| Extended L2 | 624-677 | 128-bit entries, 32 subclusters, allocation bits 0-31 and zero bits 32-63 |
+| Snapshots | 679-752 | table entry layout; v3 extra data at least to byte 55 |
+
+Not read yet: the bitmap directory and bitmap table (lines 840 onward), outside the first release. The bitmaps,
+snapshot, encryption, extended L2 and compression sections are read but the first release refuses those features
+(ROADMAP D3).
+
+Checked against the oracle fixtures: the `zero` image's `map` output (`present: true, zero: true`) agrees with the
+standard cluster descriptor's zero flag at lines 580-587.

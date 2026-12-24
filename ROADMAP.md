@@ -12,8 +12,8 @@ Status:
 - `[open]` not built; every named test is a `(to be written)` `#[ignore]` stub under `tests/` whose reason names the
   row id (never deleted, filled in when the row is built).
 
-Sources. The qcow2 specification (QEMU `docs/interop/qcow2.rst`, v11.1.4) is on disk but **not yet in `primarysource`**
-and not yet read; `docs/sources.md` records the file and its hash. No row's detail is written from memory: every Anchor says
+Sources. The qcow2 specification (QEMU `docs/interop/qcow2.rst`, v11.1.4) is on disk and was read raw on 2026-12-23
+(lines 1-840), but is **not yet in `primarysource`**; `docs/sources.md` records the file and its hash. No row's detail is written from memory: every Anchor says
 `unverified` until the spec is supplied and read.
 
 ## Milestones
@@ -29,15 +29,15 @@ and not yet read; `docs/sources.md` records the file and its hash. No row's deta
 
 | Status | Obligation | Anchor | Test |
 |---|---|---|---|
-| [open] | `qcow2.read`: read a qcow2 image (version 2 and 3): header, L1 and L2 tables, cluster size, backing file named and never opened by the core, zero clusters, unallocated clusters read as zeros, compressed clusters refused until a row says otherwise; hostile input (counts, offsets and shifts sized from the file) fails with an error, not an abort. The caller supplies bytes through a `ByteSource` (M1) | qcow2 specification **not in any local corpus**; `docs/sources.md`; moved from `imgkit/ROADMAP.md` on 2026-12-21 | `qcow2_read::header_fields_by_hand`; `qcow2_read::l1_l2_lookup_reads_a_mapped_cluster`; `qcow2_read::unallocated_and_zero_clusters_read_as_zeros`; `qcow2_read::hostile_counts_error_without_allocating` (to be written; ignored stubs) |
-| [open] | `qcow2.write`: write a qcow2 image from raw (version 3, no compression, no encryption, no snapshots): refcount table and blocks consistent with the L2 tables, zero clusters not allocated; round trip through `qcow2.read`, and the result accepted by `qemu-img check` where it is installed (M2) | qcow2 specification **not in any local corpus**; `docs/sources.md`; moved from `imgkit/ROADMAP.md` on 2026-12-21 | `qcow2_write::raw_to_qcow2_round_trips`; `qcow2_write::refcounts_match_the_allocated_clusters`; `qcow2_write::zero_clusters_are_not_allocated` (to be written; ignored stubs) |
+| [open] | `qcow2.read`: read a qcow2 image (version 2 and 3): header, L1 and L2 tables, cluster size, backing file named and never opened by the core, zero clusters, unallocated clusters read as zeros, compressed clusters refused until a row says otherwise; hostile input (counts, offsets and shifts sized from the file) fails with an error, not an abort. The caller supplies bytes through a `ByteSource` (M1) | qcow2.rst (QEMU v11.1.4) read raw 2026-12-23, lines 14-246 (header), 249-291 (extensions), 453-622 (refcounts, L1/L2), recorded in `docs/sources.md`; not yet in `primarysource`; moved from `imgkit/ROADMAP.md` on 2026-12-21 | `qcow2_read::header_fields_by_hand`; `qcow2_read::l1_l2_lookup_reads_a_mapped_cluster`; `qcow2_read::unallocated_and_zero_clusters_read_as_zeros`; `qcow2_read::hostile_counts_error_without_allocating` (to be written; ignored stubs) |
+| [open] | `qcow2.write`: write a qcow2 image from raw (version 3, no compression, no encryption, no snapshots): refcount table and blocks consistent with the L2 tables, zero clusters not allocated; round trip through `qcow2.read`, and the result accepted by `qemu-img check` where it is installed (M2) | qcow2.rst (QEMU v11.1.4) read raw 2026-12-23, lines 14-246 (header), 249-291 (extensions), 453-622 (refcounts, L1/L2), recorded in `docs/sources.md`; not yet in `primarysource`; moved from `imgkit/ROADMAP.md` on 2026-12-21 | `qcow2_write::raw_to_qcow2_round_trips`; `qcow2_write::refcounts_match_the_allocated_clusters`; `qcow2_write::zero_clusters_are_not_allocated` (to be written; ignored stubs) |
 | [open] | `oracle.qemu-img`: where `qemu-img` is installed (not on the Windows PATH as of 2026-12-16; version 11.1.4 is in the WSL distro `archlinux`, seen 2026-12-21), the writer's output is checked with `qemu-img check`, `qemu-img info --output=json` and `qemu-img convert -O raw` back to the source bytes; the tests skip with a printed reason when the binary is absent and are never counted as passing then. This is the qcow2 part of the row moved from imgkit; the VHD and VHDX oracle checks stay in imgkit (M3) | `qemu-img(1)`; **unverified** locally (no man page in the corpus) | `oracle::qcow2_is_accepted_by_qemu_img_check`; `oracle::qcow2_round_trips_through_qemu_img_convert`; `oracle::skips_when_qemu_img_is_absent` (to be written; ignored stubs) |
 
 ## Owner decisions
 
 | # | Decision | Recommended |
 |---|---|---|
-| D1 | The qcow2 specification | Resolved 2026-12-21: `qcow2.rst` at QEMU v11.1.4 fetched to `D:\reference\qcow2\` (sha256 in `docs/sources.md`); import into `primarysource` is pending, and the file is not yet read for any row |
+| D1 | The qcow2 specification | Resolved 2026-12-21: `qcow2.rst` at QEMU v11.1.4 fetched to `D:\reference\qcow2\` (sha256 in `docs/sources.md`); import into `primarysource` is pending, and the file was read raw on 2026-12-23 at the owner's instruction |
 | D2 | `ByteSource`: depend on `diskkit`'s trait or define a same-shaped one here | Own, same shape as `diskkit::ByteSource` (`len`, exact `read_at`, plus a write side), zero dependencies, adapter later; revisit when `diskkit` is published |
 | D3 | Compressed clusters (deflate, zstd) and encryption, extended L2, snapshots, internal and external data files | Out of scope for the first release; refuse with a named error |
 | D4 | First release: the crates.io name `qcowkit` is a 0.0.1 placeholder owned by b1tninja; the first real release is a new version | Publish only after `qcow2.read` and `qcow2.write` are `[ok]`; `publish = false` until then |
