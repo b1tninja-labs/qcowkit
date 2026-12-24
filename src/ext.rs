@@ -78,10 +78,16 @@ where
     S: ByteSource + ?Sized,
     F: FnMut(u32, u64, u64) -> Result<(), Error>,
 {
-    let limit = first_cluster_limit(src, header)?;
+    let mut limit = first_cluster_limit(src, header)?;
     let mut pos = area_start(header)?;
     if pos > limit {
         return Err(Error::Malformed("header_length past the first cluster"));
+    }
+    // The backing file name sits after the extension area in the first cluster (spec lines 275-278), so a name that
+    // follows the header directly, with no terminator, ends the area where the name begins. A name that lies inside
+    // the area is refused by `backing_file_name`.
+    if header.backing_file_offset >= pos && header.backing_file_offset < limit {
+        limit = header.backing_file_offset;
     }
     let mut seen = 0u8;
     loop {
@@ -311,6 +317,35 @@ mod tests {
         h.backing_file_offset = 0x210;
         h.backing_file_size = 8;
         (data, h)
+    }
+
+    #[test]
+    fn a_backing_name_right_after_the_header_without_a_terminator_is_read() {
+        // The name directly follows the header: no extension, no terminator (images from before extensions existed).
+        for (version, at) in [(2u32, 72usize), (3, 112)] {
+            let mut data = vec![0u8; 512];
+            data[at..at + 8].copy_from_slice(b"base.img");
+            let mut h = hdr(version, if version == 2 { 72 } else { 112 }, 9);
+            h.backing_file_offset = at as u64;
+            h.backing_file_size = 8;
+            assert_eq!(
+                backing_file_name(&data[..], &h).unwrap().as_deref(),
+                Some(&b"base.img"[..]),
+                "v{version}"
+            );
+            assert_eq!(Extensions::parse(&data[..], &h), Ok(Extensions::default()));
+        }
+    }
+
+    #[test]
+    fn a_name_that_starts_inside_an_extension_is_still_refused() {
+        let body = ext(EXT_BACKING_FORMAT, b"qcow2");
+        let mut data = image(&body);
+        let mut h = h512();
+        h.backing_file_offset = 112 + 4; // inside the extension header
+        h.backing_file_size = 4;
+        data[116..120].copy_from_slice(b"abcd");
+        assert!(backing_file_name(&data[..], &h).is_err());
     }
 
     #[test]
@@ -612,7 +647,7 @@ mod tests {
         let (data, h) = backing_image(12);
         let mut h = h;
         h.backing_file_size = 4;
-        for off in [1u64, 71, 72, 111, 112, 120, 127, 128, 135] {
+        for off in [1u64, 71, 72, 111, 120, 127, 135] {
             h.backing_file_offset = off;
             assert!(
                 matches!(backing_file_name(&data[..], &h), Err(Error::Malformed(_))),
@@ -661,9 +696,9 @@ mod tests {
             backing_file_name(&data[..], &h).unwrap().as_deref(),
             Some(&b"v3.qcow2"[..])
         );
-        // The name sits directly after the terminator at 520..528 (the feature table is 384 bytes).
+        // A name that starts inside an extension (here inside the 384 byte feature table) is refused.
         let mut moved = h.clone();
-        moved.backing_file_offset = 0x208;
+        moved.backing_file_offset = 0x1f0;
         assert!(backing_file_name(&data[..], &moved).is_err());
     }
 

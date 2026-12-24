@@ -12,6 +12,8 @@ const MIN_CLUSTER_BITS: u32 = 9;
 const MAX_CLUSTER_BITS: u32 = 21;
 /// Cap on the L1 table and on the refcount table, the crate's cap in `header.rs` (32 MiB).
 const MAX_TABLE_BYTES: u64 = 32 << 20;
+/// Cap on the refcount table: QEMU's 8 MB limit, spec lines 474-479.
+const MAX_REFCOUNT_TABLE_BYTES: u64 = 8 << 20;
 /// Bytes in a table entry: L1 entries, L2 entries and refcount table entries are each 64 bits (the `sizeof(uint64_t)` of the L2 formula,
 /// spec line 534; the entry layouts at lines 493-502 and 544-557).
 const ENTRY_SIZE: u64 = 8;
@@ -144,9 +146,9 @@ impl Layout {
             if needed == blocks {
                 break (blocks, table_clusters);
             }
-            // needed > blocks. Spec gives no maximum for refcount_table_clusters; the crate caps the table at 32 MiB.
-            if needed > MAX_TABLE_BYTES / ENTRY_SIZE {
-                return Err(Error::TooLarge("refcount table above 32 MiB"));
+            // needed > blocks. Spec gives no maximum for refcount_table_clusters; lines 474-479 give QEMU's 8 MB limit, adopted.
+            if needed > MAX_REFCOUNT_TABLE_BYTES / ENTRY_SIZE {
+                return Err(Error::TooLarge("refcount table above 8 MB"));
             }
             blocks = needed;
         };
@@ -427,22 +429,51 @@ mod tests {
     }
 
     #[test]
-    fn refcount_table_cap_is_not_reachable_through_params() {
-        // The L1 cap (4 Mi entries) bounds l2_tables and so data_clusters; the refcount table then needs about
-        // 2^20 blocks at most, under the 4 Mi block cap. Check the largest L1 at every size does not trip it.
+    fn the_refcount_table_cap_is_8_mib_and_the_boundary_is_exact() {
+        // At the largest image the L1 cap allows, small clusters need more refcount table than QEMU's 8 MB limit
+        // (spec lines 474-479): the plan fails with that error, never with a bigger table.
         for bits in 9..=21u32 {
             let cs = 1u64 << bits;
             let l1 = (32u64 << 20) / 8;
             let l2_entries = cs / 8;
-            let r = plan(bits, l1 * l2_entries * cs, l1, l1 * l2_entries);
-            if let Err(e) = r {
-                assert_eq!(
-                    e,
-                    Error::TooLarge("file length reaches 2^56 bytes"),
-                    "{bits}"
-                );
+            match plan(bits, l1 * l2_entries * cs, l1, l1 * l2_entries) {
+                Err(Error::TooLarge(what)) => {
+                    assert!(
+                        what == "refcount table above 8 MB"
+                            || what == "file length reaches 2^56 bytes",
+                        "{bits}: {what}"
+                    );
+                }
+                Err(e) => panic!("{bits}: {e:?}"),
+                Ok(layout) => assert!(layout.refcount_table_clusters * cs <= 8 << 20, "{bits}"),
             }
         }
+        // Bisect the exact boundary at 512 byte clusters: the largest data count that plans has a table within 8 MiB,
+        // and one more cluster of data needs more than 8 MiB.
+        let bits = 9;
+        let l1 = (32u64 << 20) / 8;
+        let virt = l1 * 64 * 512;
+        let (mut lo, mut hi) = (0u64, l1 * 64);
+        assert!(plan(bits, virt, l1, lo).is_ok());
+        assert!(plan(bits, virt, l1, hi).is_err());
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if plan(bits, virt, l1, mid).is_ok() {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let ok = plan(bits, virt, l1, lo).unwrap();
+        assert!(ok.refcount_table_clusters * 512 <= 8 << 20);
+        assert!(
+            ok.refcount_table_clusters * 512 > (8 << 20) - 512 * 2,
+            "the largest plan nearly fills the cap"
+        );
+        assert_eq!(
+            plan(bits, virt, l1, hi),
+            Err(Error::TooLarge("refcount table above 8 MB"))
+        );
     }
 
     #[test]

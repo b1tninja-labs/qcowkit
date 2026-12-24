@@ -172,10 +172,11 @@ impl Header {
         if u64::from(self.l1_size) * 8 > MAX_TABLE_BYTES {
             return Err(Error::TooLarge("l1_size above 32 MB of L1 entries"));
         }
-        // Lines 80-81 give no maximum for refcount_table_clusters; the crate caps the refcount table at the same
-        // 32 MB. Both products fit u64: the factors are below 2^32 and 2^21.
-        if u64::from(self.refcount_table_clusters) * self.cluster_size() > MAX_TABLE_BYTES {
-            return Err(Error::TooLarge("refcount table above 32 MB"));
+        // Lines 80-81 give no maximum for refcount_table_clusters; lines 474-479 give QEMU's limit of 8 MB for the
+        // refcount table, which the crate adopts. The product fits u64: the factors are below 2^32 and 2^21.
+        if u64::from(self.refcount_table_clusters) * self.cluster_size() > MAX_REFCOUNT_TABLE_BYTES
+        {
+            return Err(Error::TooLarge("refcount table above 8 MB"));
         }
         // A table that runs past 2^64 cannot be addressed in the file.
         if self
@@ -216,6 +217,8 @@ const MAX_BACKING_NAME: u32 = 1023;
 const MAX_REFCOUNT_ORDER: u32 = 6;
 /// Lines 53-54 (the size note): 32 MB, in bytes.
 const MAX_TABLE_BYTES: u64 = 32 << 20;
+/// Lines 474-479: QEMU's implementation limit on the refcount table, 8 MB, in bytes.
+const MAX_REFCOUNT_TABLE_BYTES: u64 = 8 << 20;
 /// Lines 104-108, bit 1.
 const INCOMPAT_CORRUPT: u64 = 1 << 1;
 /// Lines 109-120, bit 2.

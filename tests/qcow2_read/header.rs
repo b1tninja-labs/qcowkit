@@ -373,11 +373,11 @@ fn l1_size_cap() {
 
 #[test]
 fn refcount_table_clusters_cap() {
-    // 64 KiB clusters: 512 clusters is exactly 32 MiB.
+    // 64 KiB clusters: 128 clusters is exactly 8 MiB, QEMU's limit on the refcount table (spec lines 474-479).
     let mut b = v3();
-    put32(&mut b, 56, 512);
+    put32(&mut b, 56, 128);
     assert!(parse(&b).is_ok());
-    put32(&mut b, 56, 513);
+    put32(&mut b, 56, 129);
     assert!(matches!(parse(&b), Err(Error::TooLarge(_))));
     put32(&mut b, 56, u32::MAX);
     assert!(matches!(parse(&b), Err(Error::TooLarge(_))));

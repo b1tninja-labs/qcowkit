@@ -91,8 +91,8 @@ Choices made and tested; none is stated by the spec, so none is a conformance cl
 - Dirty bit (incompatible bit 0): accepted, since the read path does not use refcounts. Corrupt bit (bit 1): refused.
 - `crypt_method` above 2: Malformed. `l1_size` 0: accepted. Header padding (bytes 105 to `header_length`) is not required to be zero.
 - Caps (crate choices): cluster_bits at most 21 (the spec's note on QEMU's 2 MB limit, lines 43-45), L1 table and refcount table
-  at most 32 MiB each (L1 from the note at lines 53-54; the refcount cap reuses the figure, the spec's own 8 MB note at
-  lines 474-479 is not used), strings in extensions at most 1023 bytes.
+  at most 32 MiB (L1, from the note at lines 53-54) and 8 MiB (refcount table, from the note at lines 474-479; this was
+  32 MiB until the 2026-12-23 review, which pointed at the spec's 8 MB), strings in extensions at most 1023 bytes.
 - Extensions: no terminator is tolerated (the area ends at the first cluster's end); a repeated known extension type is
   Malformed (lines 272-273); the backing name must lie after the extension area.
 - Mapping: an L1 index at or past `l1_size` is Malformed (the spec is silent; QEMU may read it as unallocated, not
@@ -121,3 +121,17 @@ verified that the `@v11.1.4` form of the ref resolves.
 - Refcount table entries carry no flag bits (lines 492-498), so an offset of 2^56 or above is accepted there but not in L1 and
   L2 entries (bits 9-55).
 - The file is capped below 2^56 bytes (lines 469-471, 524-525).
+
+## Review of 2026-12-23 (two read-only agents) and what was done
+
+- **Fixed:** a backing file name that directly follows the header with no extension area and no terminator (old images)
+  was refused because the name bytes were parsed as an extension. The extension walk now ends where the name begins
+  (spec lines 275-278). A name that starts inside an extension is still refused.
+- **Fixed:** the refcount table cap is 8 MiB (reader and writer), see above.
+- **Kept, deliberately:** the corrupt bit (incompatible bit 1) is refused for reading although the spec only forbids
+  writing (lines 104-107); an L1 index at or past `l1_size`, a standard cluster wholly past the end of the file, and
+  `cluster_bits` above 21 are errors (the spec is silent or only notes QEMU's limits).
+- **Not checked:** the autoclear combinations (raw-external-data needs external-data; bitmaps bit needs the extension);
+  the reader consumes neither bit. Header padding is not required to be zero.
+- The writer review ran 88 images (cluster_bits 9, 12 and 16; sizes at every cluster and L2 boundary, the empty image,
+  a multi-refcount-block image) through `qemu-img check` 11.1.4: no error, leak or corruption.
