@@ -8,6 +8,7 @@
 extern crate alloc;
 
 pub mod backing;
+pub mod check;
 pub mod encode;
 pub mod error;
 pub mod ext;
@@ -16,6 +17,7 @@ pub mod layout;
 pub mod mapping;
 pub mod refcount;
 pub mod sink;
+pub mod snapshots;
 pub mod source;
 pub mod writer;
 pub mod zero;
