@@ -1,0 +1,70 @@
+{
+    "children": [
+        {
+            "name": "file",
+            "info": {
+                "children": [
+                ],
+                "virtual-size": 4608,
+                "filename": "/mnt/d/temp/qsnap-scratch/snap-3.qcow2",
+                "format": "file",
+                "actual-size": 8192,
+                "format-specific": {
+                    "type": "file",
+                    "data": {
+                    }
+                },
+                "dirty-flag": false
+            }
+        }
+    ],
+    "snapshots": [
+        {
+            "icount": 0,
+            "vm-clock-nsec": 0,
+            "name": "alpha",
+            "date-sec": 1798168961,
+            "date-nsec": 448056000,
+            "vm-clock-sec": 0,
+            "id": "1",
+            "vm-state-size": 0
+        },
+        {
+            "icount": 0,
+            "vm-clock-nsec": 0,
+            "name": "beta-2",
+            "date-sec": 1798168962,
+            "date-nsec": 497283000,
+            "vm-clock-sec": 0,
+            "id": "2",
+            "vm-state-size": 0
+        },
+        {
+            "icount": 0,
+            "vm-clock-nsec": 0,
+            "name": "gamma",
+            "date-sec": 1798168964,
+            "date-nsec": 314380000,
+            "vm-clock-sec": 0,
+            "id": "3",
+            "vm-state-size": 0
+        }
+    ],
+    "virtual-size": 65536,
+    "filename": "/mnt/d/temp/qsnap-scratch/snap-3.qcow2",
+    "cluster-size": 512,
+    "format": "qcow2",
+    "actual-size": 8192,
+    "format-specific": {
+        "type": "qcow2",
+        "data": {
+            "compat": "1.1",
+            "compression-type": "zlib",
+            "lazy-refcounts": false,
+            "refcount-bits": 16,
+            "corrupt": false,
+            "extended-l2": false
+        }
+    },
+    "dirty-flag": false
+}

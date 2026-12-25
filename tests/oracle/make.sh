@@ -29,5 +29,12 @@ for f in v2 v3 v3-4k empty overlay compressed prealloc zero corrupt-refcount; do
   $Q check --output=json -U "$f.qcow2" > "$f.check.json" 2>"$f.check.err" || true
   $Q map --output=json -U "$f.qcow2" > "$f.map.json" 2>"$f.map.err" || true
 done
+# snapshots: 0, 1 and 3 snapshots and one with a long name, 512-byte clusters so the files stay small. The dates are
+# the moment of creation, so a regenerated fixture has other bytes (and another SHA256SUMS line) than the recorded one.
+for n in snap-0 snap-1 snap-3 snap-long; do $Q create -f qcow2 -o compat=1.1,cluster_size=512 $n.qcow2 64k >/dev/null; done
+$Q snapshot -c one snap-1.qcow2
+for n in alpha beta-2 gamma; do $Q snapshot -c $n snap-3.qcow2; done
+$Q snapshot -c "long-snapshot-name-$(printf '%0200d' 7)" snap-long.qcow2
+for f in snap-0 snap-1 snap-3 snap-long; do $Q info --output=json $f.qcow2 > $f.info.json; done
 sha256sum *.qcow2 *.raw > SHA256SUMS
 ls -l *.qcow2
