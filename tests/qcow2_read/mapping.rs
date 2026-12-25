@@ -291,16 +291,39 @@ fn l1_table_location_is_checked() {
 #[test]
 fn l2_entry_checks() {
     let one = |v: u64, ver: u32| small(ver, &[(0, v)]).map_cluster(0);
-    // Compressed (bit 62, line 565): refused whatever else is set.
+    // Compressed (bit 62, `qemuspecs:qcow2@v11.1.4§11`): a different descriptor, so the standard reserved bits and the
+    // zero flag mean nothing in it. With 512-byte clusters x = 61: the offset is bits 0-55 (56-60 must be 0) and bit
+    // 61 counts one extra sector.
+    assert_eq!(
+        one(COMPRESSED | 0x600 | 1, 3),
+        Ok(ClusterKind::Compressed {
+            host_offset: 0x601,
+            size: 512 - 1
+        })
+    );
+    assert_eq!(
+        one(COMPRESSED | COPIED | 0x600, 3),
+        Ok(ClusterKind::Compressed {
+            host_offset: 0x600,
+            size: 512
+        })
+    );
+    assert_eq!(
+        one(COMPRESSED | (1 << 61) | 0x600, 2),
+        Ok(ClusterKind::Compressed {
+            host_offset: 0x600,
+            size: 1024
+        })
+    );
+    // An offset past the source, and offset bits above 55.
     assert!(matches!(
-        one(COMPRESSED | 0x1234, 3),
-        Err(Error::Unsupported(_))
+        one(COMPRESSED | 0x10_0000, 3),
+        Err(Error::Malformed(_))
     ));
     assert!(matches!(
-        one(COMPRESSED | COPIED, 3),
-        Err(Error::Unsupported(_))
+        one(COMPRESSED | (1 << 58) | 0x600, 3),
+        Err(Error::Malformed(_))
     ));
-    assert!(matches!(one(COMPRESSED, 2), Err(Error::Unsupported(_))));
     // Reserved bits 1-8 and 56-61 (lines 589, 597).
     for bit in (1..9).chain(56..62) {
         assert!(

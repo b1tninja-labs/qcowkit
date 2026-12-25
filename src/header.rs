@@ -139,10 +139,18 @@ impl Header {
         if self.incompatible_features & INCOMPAT_EXTERNAL_DATA != 0 {
             return Err(Error::Unsupported("external data file"));
         }
+        // Bit 3 (`qemuspecs:qcow2@v11.1.4§1`, `§2`): the compression_type field must be present and non-zero; 1 is zstd,
+        // any other value is not defined.
         if self.incompatible_features & INCOMPAT_COMPRESSION_TYPE != 0 {
-            return Err(Error::Unsupported(
-                "compression type bit (non-deflate compression)",
-            ));
+            match self.compression_type {
+                0 => {
+                    return Err(Error::Malformed(
+                        "compression type bit set but compression_type is zero or absent",
+                    ));
+                }
+                1 => {}
+                _ => return Err(Error::Unsupported("unknown compression_type")),
+            }
         }
         // `qemuspecs:qcow2@v11.1.4§1` (cluster_bits note): with Extended L2 Entries cluster_bits must be at least 14.
         if self.has_extended_l2() && self.cluster_bits < EXTENDED_L2_MIN_CLUSTER_BITS {
@@ -151,7 +159,8 @@ impl Header {
             ));
         }
         // Lines 218-235 (notably 224-227): without the compression type bit the field must be absent or zero.
-        if self.compression_type != 0 {
+        if self.compression_type != 0 && self.incompatible_features & INCOMPAT_COMPRESSION_TYPE == 0
+        {
             return Err(Error::Malformed(
                 "compression_type nonzero without its incompatible bit",
             ));

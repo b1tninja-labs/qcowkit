@@ -260,9 +260,11 @@ mod tests {
                     let got = image.map_cluster(0);
                     // Expected, from lines 561-597.
                     let host = e & (((1u64 << 56) - 1) & !511);
-                    let want = if e >> 62 & 1 == 1 {
-                        Err(Error::Unsupported("compressed cluster"))
-                    } else if e & 0x1fe != 0 || e >> 56 & 0x3f != 0 {
+                    // Bit 62 selects the compressed descriptor, a different layout (`tests/qcow2_read/compressed.rs`).
+                    if e >> 62 & 1 == 1 {
+                        continue;
+                    }
+                    let want = if e & 0x1fe != 0 || e >> 56 & 0x3f != 0 {
                         Err(Error::Malformed("reserved bits set in an L2 entry"))
                     } else if host & (cs - 1) != 0 {
                         Err(Error::Malformed("host cluster offset not cluster aligned"))

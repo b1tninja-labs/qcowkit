@@ -1,0 +1,10 @@
+{
+    "image-end-offset": 114688,
+    "compressed-clusters": 5,
+    "total-clusters": 5,
+    "check-errors": 0,
+    "allocated-clusters": 5,
+    "filename": "comp-extl2-16k.qcow2",
+    "format": "qcow2",
+    "fragmented-clusters": 5
+}

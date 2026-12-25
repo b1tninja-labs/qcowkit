@@ -120,6 +120,9 @@ fn check_map(img: &Image<&[u8]>, map: &[Run], what: &str) {
                         r.zero
                     );
                 }
+                SubclusterKind::Compressed { .. } => {
+                    panic!("{what}: {at}: these images have no compressed clusters")
+                }
                 SubclusterKind::Unallocated => {
                     assert!(
                         !r.present && r.zero && !r.data,
@@ -177,6 +180,7 @@ fn recorded_images_cover_every_subcluster_state() {
                     SubclusterKind::Standard { .. } => standard += 1,
                     SubclusterKind::Zero => zero += 1,
                     SubclusterKind::Unallocated => unalloc += 1,
+                    SubclusterKind::Compressed { .. } => panic!("{name}: unexpected compressed"),
                 }
                 s += sub;
             }

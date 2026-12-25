@@ -1,0 +1,10 @@
+{
+    "image-end-offset": 27136,
+    "compressed-clusters": 130,
+    "total-clusters": 138,
+    "check-errors": 0,
+    "allocated-clusters": 130,
+    "filename": "comp-512.qcow2",
+    "format": "qcow2",
+    "fragmented-clusters": 130
+}

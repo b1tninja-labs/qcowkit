@@ -29,8 +29,13 @@
 //! and two buffers of one cluster (at most 2 MiB each). The check refuses with [`Error::TooLarge`] a file of more than
 //! [`MAX_CLUSTERS`] clusters (`2^24`: 80 MiB of counters) and stops, with the same error, after reading more than
 //! [`MAX_METADATA_BYTES`] bytes of metadata (`2^29`). Every table walked is capped by the header caps (L1 32 MiB,
-//! refcount table 8 MiB) and every table or block is read at most once, so the work is linear in the bytes read. A
-//! compressed cluster is [`Error::Unsupported`], as everywhere in this release.
+//! refcount table 8 MiB) and every table or block is read at most once, so the work is linear in the bytes read.
+//!
+//! A compressed cluster (`§11`) references every host cluster its data may span: the descriptor gives the offset of the
+//! data, unaligned, and the number of 512-byte sectors it runs through, so the range is at most two clusters and a bit
+//! more, and each cluster it touches gains one reference, as `qemu-img check` counts them. Two compressed clusters that
+//! share a host cluster give it two. The data itself is not decompressed. Images with Extended L2 Entries (`§12`) are
+//! not walked specially by this check.
 
 use crate::refcount::entries_per_block;
 use crate::{ByteSource, Error, Image};
@@ -55,6 +60,8 @@ pub struct Report {
     pub referenced_clusters: u64,
     /// L2 entries that map a guest cluster to a host cluster (standard, no zero flag).
     pub data_clusters: u64,
+    /// L2 entries with a compressed descriptor (bit 62, `§11`).
+    pub compressed_clusters: u64,
     /// Things that are wrong: a reference outside the file, misaligned or reserved bits in a table entry, a metadata
     /// cluster claimed twice or overlapping another structure, a refcount below the number of references, a copied
     /// bit on a cluster whose refcount is not 1, a table cut short by the end of the file. One per bad entry or cluster.
@@ -112,7 +119,6 @@ struct Walk<'a, S: ByteSource + ?Sized> {
     refs: Vec<u32>,
     kind: Vec<u8>,
     bytes: u64,
-    compressed: bool,
     /// Walking a snapshot's L1 table (`§13`): the copied bit "doesn't need to be accurate in inactive L1 tables", an L2
     /// table the active table also uses is shared, not a second claim, and nothing here counts as a guest data cluster.
     snapshot: bool,
@@ -279,9 +285,6 @@ impl<S: ByteSource + ?Sized> Walk<'_, S> {
             let left = ix((entries - k * per).min(per));
             for e in buf[..got].chunks_exact(8).take(left) {
                 self.l1_entry(be64(e), buf2)?;
-                if self.compressed {
-                    return Err(Error::Unsupported("compressed cluster"));
-                }
             }
         }
         Ok(())
@@ -365,12 +368,36 @@ impl<S: ByteSource + ?Sized> Walk<'_, S> {
         Ok(())
     }
 
+    /// A compressed descriptor (`§11`): one reference to every host cluster the data may span.
+    fn compressed_entry(&mut self, e: u64) {
+        // `§11`: the copied bit is 0 for compressed clusters.
+        if e & COPIED != 0 && !self.snapshot {
+            self.rep.corruptions += 1;
+        }
+        // `§11`: x = 62 - (cluster_bits - 8); bits 0 to x-1 are the offset, which must not use bits above 55.
+        let x = 62 - (self.cb - 8);
+        let host = e & ((1u64 << x) - 1);
+        if host >> 56 != 0 {
+            self.rep.corruptions += 1;
+            return;
+        }
+        let sectors = ((e >> x) & ((1u64 << (62 - x)) - 1)) + 1;
+        // The data starts at `host` and its sectors end at a multiple of 512 past the sector holding `host`.
+        let end = (host & !511) + sectors * 512;
+        if !self.snapshot {
+            self.rep.compressed_clusters += 1;
+        }
+        for c in (host >> self.cb)..=((end - 1) >> self.cb) {
+            self.claim_data(c, false);
+        }
+    }
+
     fn l2_entry(&mut self, e: u64) {
         if e == 0 {
             return;
         }
         if e & L2_COMPRESSED != 0 {
-            self.compressed = true;
+            self.compressed_entry(e);
             return;
         }
         if e & L2_RESERVED != 0 || (e & ZERO != 0 && self.version < 3) {
@@ -399,7 +426,7 @@ impl<S: ByteSource + ?Sized> Walk<'_, S> {
 ///
 /// # Errors
 /// The errors of opening the image; [`Error::TooLarge`] when the file has more than [`MAX_CLUSTERS`] clusters or the
-/// walk reads more than [`MAX_METADATA_BYTES`]; [`Error::Unsupported`] for a compressed cluster; the source's errors.
+/// walk reads more than [`MAX_METADATA_BYTES`]; the source's errors.
 /// Findings about its contents are reported in the [`Report`], not as errors.
 pub fn check<S: ByteSource + ?Sized>(src: &S) -> Result<Report, Error> {
     let image = Image::open(src)?;
@@ -422,7 +449,6 @@ pub fn check<S: ByteSource + ?Sized>(src: &S) -> Result<Report, Error> {
         refs: vec![0u32; count],
         kind: vec![0u8; count],
         bytes: 0,
-        compressed: false,
         snapshot: false,
         rep: Report {
             dirty: h.incompatible_features & 1 != 0,

@@ -191,15 +191,69 @@ fn the_dirty_bit_is_reported() {
     assert!(r.is_clean(), "{r:?}");
 }
 
+/// `§11`: a compressed descriptor with 512-byte clusters (`x = 61`) naming the sector at `host`, `extra` further sectors.
+fn compressed(host: u64, extra: u64) -> u64 {
+    (1 << 62) | (extra << 61) | host
+}
+
 #[test]
-fn a_compressed_cluster_is_unsupported() {
+fn a_compressed_cluster_references_the_host_cluster_it_spans() {
+    let mut img = base();
+    // Guest cluster 3's host cluster, reinterpreted as the one sector of a compressed cluster: the same reference.
+    let host = host_of(&img, 3);
+    let at = l2_at(&img, 3);
+    put64(&mut img, at, compressed(host, 0));
+    let r = report(&img);
+    assert!(r.is_clean(), "{r:?}");
+    assert_eq!((r.compressed_clusters, r.data_clusters), (1, 2), "{r:?}");
+    assert_eq!(r.referenced_clusters, r.host_clusters);
+    // An offset inside the sector is the same cluster.
+    put64(&mut img, at, compressed(host + 300, 0));
+    let r = report(&img);
+    assert!(r.is_clean(), "{r:?}");
+}
+
+#[test]
+fn a_compressed_cluster_may_not_carry_the_copied_bit() {
+    let mut img = base();
+    let host = host_of(&img, 3);
+    let at = l2_at(&img, 3);
+    put64(&mut img, at, (1 << 63) | compressed(host, 0));
+    let r = report(&img);
+    assert_eq!((r.corruptions, r.leaks), (1, 0), "{r:?}");
+    assert_eq!(r.compressed_clusters, 1);
+}
+
+#[test]
+fn a_compressed_cluster_counts_every_cluster_its_sectors_reach() {
+    let mut img = base();
+    // Guest clusters 0 and 3 are written one after the other, so their host clusters are neighbours.
+    let (a, b) = (host_of(&img, 0), host_of(&img, 3));
+    assert_eq!(b, a + 512, "the layout the test relies on");
+    // Guest cluster 0 becomes a compressed cluster of two sectors: it now references cluster b as well, which guest
+    // cluster 3 also references, so b has two references and a refcount of 1.
+    let at = l2_at(&img, 0);
+    put64(&mut img, at, compressed(a, 1));
+    let r = report(&img);
+    assert_eq!(r.compressed_clusters, 1);
+    assert!(r.corruptions >= 1, "{r:?}");
+    // Make the second sector the refcount-2 cluster: no corruption on b's refcount.
+    let c = b / 512;
+    set_refcount16(&mut img, c, 2);
+    let r = report(&img);
+    assert_eq!(r.leaks, 0, "{r:?}");
+}
+
+#[test]
+fn a_compressed_offset_above_bit_55_is_a_corruption() {
+    // 512-byte clusters: x = 61, so bits 56-60 of the descriptor are offset bits that must be 0.
     let mut img = base();
     let at = l2_at(&img, 3);
-    put64(&mut img, at, 1 << 62);
-    assert_eq!(
-        check(&img[..]),
-        Err(qcowkit::Error::Unsupported("compressed cluster"))
-    );
+    let host = host_of(&img, 3);
+    put64(&mut img, at, (1 << 62) | (1 << 58) | host);
+    let r = report(&img);
+    assert!(r.corruptions >= 1, "{r:?}");
+    assert_eq!(r.compressed_clusters, 0, "{r:?}");
 }
 
 #[test]
