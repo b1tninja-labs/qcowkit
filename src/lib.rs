@@ -2,7 +2,8 @@
 //!
 //! The caller supplies bytes through [`ByteSource`]; the crate never opens a file, reads a clock or draws randomness.
 //! Hostile input fails with an [`Error`], never an abort or an unbounded allocation. The first release refuses
-//! compression, encryption, extended L2 entries, external data files and snapshots (ROADMAP D3).
+//! compression, encryption, extended L2 entries and external data files (ROADMAP D3). An image with internal
+//! snapshots opens and reads as its active L1 table says; [`snapshots::list`] names the snapshots.
 #![no_std]
 
 extern crate alloc;

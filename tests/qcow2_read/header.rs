@@ -438,10 +438,31 @@ fn tables_may_not_run_past_2_pow_64() {
 }
 
 #[test]
-fn snapshots_are_refused() {
+fn snapshots_are_accepted_and_their_table_place_is_checked() {
+    // `qemuspecs:qcow2@v11.1.4§1`: snapshots_offset "Must be aligned to a cluster boundary"; §13: the header's L1 table
+    // stays the active one, so a count above zero is no reason to refuse the image.
     let mut b = v3();
     put32(&mut b, 60, 1);
-    assert!(matches!(parse(&b), Err(Error::Unsupported(m)) if m.contains("snapshots")));
+    put64(&mut b, 64, 0x5_0000);
+    let h = parse(&b).expect("an image with a snapshot opens");
+    assert_eq!((h.nb_snapshots, h.snapshots_offset), (1, 0x5_0000));
+    // Misaligned offset.
+    put64(&mut b, 64, 0x5_0200);
+    assert!(matches!(parse(&b), Err(Error::Malformed(m)) if m.contains("snapshots_offset")));
+    // A table that runs past 2^64.
+    put64(&mut b, 64, u64::MAX - 0xffff);
+    put32(&mut b, 60, 3000);
+    assert!(matches!(parse(&b), Err(Error::Malformed(m)) if m.contains("snapshot table")));
+    // More snapshots than the crate's cap.
+    put64(&mut b, 64, 0x5_0000);
+    put32(&mut b, 60, 65_537);
+    assert!(matches!(parse(&b), Err(Error::TooLarge(_))));
+    put32(&mut b, 60, 65_536);
+    assert!(parse(&b).is_ok());
+    // With no snapshots the offset is not consulted (qemu leaves a stale one).
+    put32(&mut b, 60, 0);
+    put64(&mut b, 64, 0x5_0200);
+    assert!(parse(&b).is_ok());
 }
 
 #[test]

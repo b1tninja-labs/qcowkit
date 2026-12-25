@@ -59,7 +59,7 @@ impl Header {
     /// # Errors
     /// [`Error::BadMagic`], [`Error::UnsupportedVersion`], [`Error::Malformed`] and [`Error::TooLarge`] for a field
     /// outside the specification or the crate's caps; [`Error::Unsupported`] for an unknown incompatible feature bit,
-    /// a feature this release refuses (ROADMAP D3), encryption or snapshots; [`Error::OutOfRange`] when the source is
+    /// a feature this release refuses (ROADMAP D3) or encryption; [`Error::OutOfRange`] when the source is
     /// shorter than the header.
     pub fn parse<S: ByteSource + ?Sized>(src: &S) -> Result<Self, Error> {
         // Lines 19-88 of the spec: the 72 bytes common to versions 2 and 3.
@@ -215,9 +215,26 @@ impl Header {
         {
             return Err(Error::Malformed("refcount table runs past 2^64"));
         }
-        // Lines 83-84: this release refuses internal snapshots (ROADMAP D3).
+        // `qemuspecs:qcow2@v11.1.4§13`: snapshots do not change how the image is read. The header's L1 table is the
+        // active one, the guest's view; the snapshot table only lists the others (see `snapshots::list`). So an image
+        // with snapshots opens, and only the table's place is checked here. `§1` (`snapshots_offset`): the table
+        // "Must be aligned to a cluster boundary" (not consulted when there are no snapshots, as qemu leaves a stale
+        // offset); `§1` gives no maximum for `nb_snapshots`, the crate adopts `snapshots::MAX_SNAPSHOTS`; every entry
+        // is at least 40 bytes (`§13`), and the table must not run past 2^64.
         if self.nb_snapshots != 0 {
-            return Err(Error::Unsupported("internal snapshots"));
+            if self.nb_snapshots > crate::snapshots::MAX_SNAPSHOTS {
+                return Err(Error::TooLarge("nb_snapshots above 65536"));
+            }
+            if self.snapshots_offset & (self.cluster_size() - 1) != 0 {
+                return Err(Error::Malformed("snapshots_offset not cluster aligned"));
+            }
+            if self
+                .snapshots_offset
+                .checked_add(u64::from(self.nb_snapshots) * 40)
+                .is_none()
+            {
+                return Err(Error::Malformed("snapshot table runs past 2^64"));
+            }
         }
         Ok(())
     }

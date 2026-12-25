@@ -13,6 +13,10 @@
 //! * a structure must lie in the file, and a cluster belongs to at most one metadata structure (a second claim on an
 //!   L2 table, refcount block, table or header cluster is a corruption, the claim is not counted and the structure is
 //!   not walked again);
+//! * the snapshot table and each snapshot's L1 table are walked like the active one (`§13`): the table's clusters and
+//!   each snapshot's L1 table count one reference, an L2 table counts one per L1 entry that names it (a snapshot shares
+//!   the active image's), and the clusters an L2 table names count once per walk of it. The copied bit is not checked
+//!   through a snapshot's L1 table ("doesn't need to be accurate in inactive L1 tables", `§13`);
 //! * the copied bit means "refcount exactly one" (`§11`), so a copied entry whose cluster has another refcount is wrong.
 //!
 //! A stored refcount below the computed one is a corruption (the cluster could be reused while referenced); above it a
@@ -68,6 +72,9 @@ impl Report {
     }
 }
 
+/// The cap on one snapshot's L1 table, the same 32 MB the header applies to the active one (`§1`, `l1_size`).
+const MAX_L1_BYTES: u64 = 32 << 20;
+
 /// Bits 9-55 of a table entry (`§10`, `§11`).
 const OFFSET_MASK: u64 = ((1u64 << 56) - 1) & !((1u64 << 9) - 1);
 /// L1 entry bits 0-8 and 56-62 (`§11`).
@@ -84,7 +91,9 @@ const REFTABLE: u8 = 2;
 const REFBLOCK: u8 = 3;
 const L1: u8 = 4;
 const L2: u8 = 5;
-const DATA: u8 = 6;
+/// The snapshot table (`§13`).
+const SNAPTAB: u8 = 6;
+const DATA: u8 = 7;
 const ROLE: u8 = 0x0f;
 /// Some entry that references this cluster has the copied bit.
 const F_COPIED: u8 = 0x20;
@@ -104,6 +113,9 @@ struct Walk<'a, S: ByteSource + ?Sized> {
     kind: Vec<u8>,
     bytes: u64,
     compressed: bool,
+    /// Walking a snapshot's L1 table (`§13`): the copied bit "doesn't need to be accurate in inactive L1 tables", an L2
+    /// table the active table also uses is shared, not a second claim, and nothing here counts as a guest data cluster.
+    snapshot: bool,
     rep: Report,
 }
 
@@ -251,6 +263,77 @@ impl<S: ByteSource + ?Sized> Walk<'_, S> {
         self.rep.leaks += nonzero_from(block, inside, epb, order);
     }
 
+    /// Claim the L1 table of `entries` entries at `off` and walk it: each entry's L2 table and what that names.
+    fn walk_l1(
+        &mut self,
+        off: u64,
+        entries: u64,
+        buf: &mut [u8],
+        buf2: &mut [u8],
+    ) -> Result<(), Error> {
+        let per = self.cs / 8;
+        let clusters = (entries * 8).div_ceil(self.cs);
+        self.claim_range(off >> self.cb, clusters, L1);
+        for k in 0..clusters {
+            let got = self.read(buf, off + k * self.cs)?;
+            let left = ix((entries - k * per).min(per));
+            for e in buf[..got].chunks_exact(8).take(left) {
+                self.l1_entry(be64(e), buf2)?;
+                if self.compressed {
+                    return Err(Error::Unsupported("compressed cluster"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The snapshot table at `table_off` (`§13`: its clusters count one reference) and each snapshot's L1 table, walked
+    /// in snapshot mode (see [`Walk::snapshot`]).
+    fn walk_snapshots(
+        &mut self,
+        snaps: &[crate::snapshots::Snapshot],
+        table_off: u64,
+        buf: &mut [u8],
+        buf2: &mut [u8],
+    ) -> Result<(), Error> {
+        if snaps.is_empty() {
+            return Ok(());
+        }
+        let table_bytes: u64 = snaps
+            .iter()
+            .map(|s| {
+                let body =
+                    40 + u64::from(s.extra_data_size) + s.id.len() as u64 + s.name.len() as u64;
+                body.div_ceil(8) * 8
+            })
+            .sum();
+        self.claim_range(table_off >> self.cb, table_bytes.div_ceil(self.cs), SNAPTAB);
+        self.snapshot = true;
+        for s in snaps {
+            if u64::from(s.l1_size) * 8 > MAX_L1_BYTES {
+                return Err(Error::TooLarge(
+                    "snapshot l1_size above 32 MB of L1 entries",
+                ));
+            }
+            self.walk_l1(s.l1_table_offset, u64::from(s.l1_size), buf, buf2)?;
+        }
+        self.snapshot = false;
+        Ok(())
+    }
+
+    /// One reference from an L1 entry to the L2 table at cluster `c`. In a snapshot's L1 table an L2 table already
+    /// claimed by an L2 reference is shared (`§13`: creating a snapshot "the refcount of all L2 tables and clusters
+    /// reachable from this L1 table must be increased"), so it gains a reference; anywhere else a second claim is a
+    /// corruption. The table is walked again either way, as `qemu-img check` does: each walk references the clusters
+    /// it names once more.
+    fn claim_l2(&mut self, c: u64) -> bool {
+        if self.snapshot && c < self.n && self.role(c) == L2 {
+            self.refs[ix(c)] = self.refs[ix(c)].saturating_add(1);
+            return true;
+        }
+        self.claim(c, L2)
+    }
+
     fn l1_entry(&mut self, v: u64, buf: &mut [u8]) -> Result<(), Error> {
         if v == 0 || v == COPIED {
             return Ok(());
@@ -266,10 +349,10 @@ impl<S: ByteSource + ?Sized> Walk<'_, S> {
         let Some(c) = self.aligned(off) else {
             return Ok(());
         };
-        if !self.claim(c, L2) {
+        if !self.claim_l2(c) {
             return Ok(());
         }
-        if v & COPIED != 0 {
+        if v & COPIED != 0 && !self.snapshot {
             self.kind[ix(c)] |= F_COPIED;
         }
         let got = self.read(buf, off)?;
@@ -305,10 +388,10 @@ impl<S: ByteSource + ?Sized> Walk<'_, S> {
             }
             return;
         }
-        if e & ZERO == 0 {
+        if e & ZERO == 0 && !self.snapshot {
             self.rep.data_clusters += 1;
         }
-        self.claim_data(host >> self.cb, e & COPIED != 0);
+        self.claim_data(host >> self.cb, e & COPIED != 0 && !self.snapshot);
     }
 }
 
@@ -340,6 +423,7 @@ pub fn check<S: ByteSource + ?Sized>(src: &S) -> Result<Report, Error> {
         kind: vec![0u8; count],
         bytes: 0,
         compressed: false,
+        snapshot: false,
         rep: Report {
             dirty: h.incompatible_features & 1 != 0,
             host_clusters: n,
@@ -348,7 +432,6 @@ pub fn check<S: ByteSource + ?Sized>(src: &S) -> Result<Report, Error> {
     };
     let mut buf = vec![0u8; ix(cs)];
     let mut buf2 = vec![0u8; ix(cs)];
-    let per = cs / 8;
 
     // The header cluster (`§1`); the file is at least the header long, so cluster 0 exists.
     w.claim(0, HEADER);
@@ -372,21 +455,18 @@ pub fn check<S: ByteSource + ?Sized>(src: &S) -> Result<Report, Error> {
     }
 
     // The L1 table, each L2 table and the clusters they map (`§11`).
-    let l1_entries = u64::from(h.l1_size);
-    let l1_clusters = (l1_entries * 8).div_ceil(cs);
-    w.claim_range(h.l1_table_offset >> cb, l1_clusters, L1);
-    for k in 0..l1_clusters {
-        let got = w.read(&mut buf, h.l1_table_offset + k * cs)?;
-        let left = ix((l1_entries - k * per).min(per));
-        for e in buf[..got].chunks_exact(8).take(left) {
-            w.l1_entry(be64(e), &mut buf2)?;
-            if w.compressed {
-                return Err(Error::Unsupported("compressed cluster"));
-            }
-        }
-    }
+    w.walk_l1(h.l1_table_offset, u64::from(h.l1_size), &mut buf, &mut buf2)?;
+
+    // The snapshot table and each snapshot's L1 table (`§13`); the header's L1 table above is the active one.
+    w.walk_snapshots(
+        &crate::snapshots::list(src, h)?,
+        h.snapshots_offset,
+        &mut buf,
+        &mut buf2,
+    )?;
 
     // The stored refcounts against the computed ones.
+    let per = cs / 8;
     for k in 0..rt_clusters {
         let got = w.read(&mut buf, h.refcount_table_offset + k * cs)?;
         for (i, e) in buf[..got].chunks_exact(8).enumerate() {

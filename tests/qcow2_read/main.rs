@@ -4,3 +4,4 @@ mod extl2;
 mod header;
 mod hostile;
 mod mapping;
+mod snapshots;

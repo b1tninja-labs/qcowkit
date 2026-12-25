@@ -1,5 +1,6 @@
 //! The snapshot table (`qcow2.read`, listing only; `qemuspecs:qcow2@v11.1.4§13`): parse the snapshot entries the header
-//! points at. Opening an image with snapshots still goes through `Header::parse`, which refuses them for now.
+//! points at. An image with snapshots opens like any other: the header's L1 table is the live guest view and
+//! these entries only name the other L1 tables (§13).
 //!
 //! Spec refs below name the section and, where it helps, the block (`¶n`, the 1-based block count of the section as
 //! `qemuspecs_read` counts them). Section 13 holds, in order: the principle of operation, the directory paragraph
