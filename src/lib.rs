@@ -13,6 +13,7 @@ pub mod encode;
 pub mod error;
 pub mod ext;
 pub mod header;
+pub mod inflate;
 pub mod layout;
 pub mod mapping;
 pub mod refcount;
@@ -21,6 +22,7 @@ pub mod snapshots;
 pub mod source;
 pub mod writer;
 pub mod zero;
+pub mod zstd;
 
 pub use backing::Backing;
 pub use error::Error;
