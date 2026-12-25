@@ -1,0 +1,9 @@
+[{ "start": 0, "length": 2048, "depth": 0, "present": false, "zero": true, "data": false, "compressed": false, "offset": 163840},
+{ "start": 2048, "length": 1024, "depth": 0, "present": true, "zero": false, "data": true, "compressed": false, "offset": 165888},
+{ "start": 3072, "length": 1024, "depth": 0, "present": true, "zero": true, "data": false, "compressed": false, "offset": 166912},
+{ "start": 4096, "length": 28672, "depth": 0, "present": false, "zero": true, "data": false, "compressed": false, "offset": 167936},
+{ "start": 32768, "length": 32768, "depth": 0, "present": false, "zero": true, "data": false, "compressed": false},
+{ "start": 65536, "length": 2048, "depth": 0, "present": false, "zero": true, "data": false, "compressed": false, "offset": 196608},
+{ "start": 67584, "length": 3072, "depth": 0, "present": true, "zero": false, "data": true, "compressed": false, "offset": 198656},
+{ "start": 70656, "length": 27648, "depth": 0, "present": false, "zero": true, "data": false, "compressed": false, "offset": 201728},
+{ "start": 98304, "length": 32768, "depth": 0, "present": false, "zero": true, "data": false, "compressed": false}]

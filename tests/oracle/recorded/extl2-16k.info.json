@@ -1,0 +1,38 @@
+{
+    "children": [
+        {
+            "name": "file",
+            "info": {
+                "children": [
+                ],
+                "virtual-size": 147968,
+                "filename": "extl2-16k.qcow2",
+                "format": "file",
+                "actual-size": 151552,
+                "format-specific": {
+                    "type": "file",
+                    "data": {
+                    }
+                },
+                "dirty-flag": false
+            }
+        }
+    ],
+    "virtual-size": 131072,
+    "filename": "extl2-16k.qcow2",
+    "cluster-size": 16384,
+    "format": "qcow2",
+    "actual-size": 151552,
+    "format-specific": {
+        "type": "qcow2",
+        "data": {
+            "compat": "1.1",
+            "compression-type": "zlib",
+            "lazy-refcounts": false,
+            "refcount-bits": 16,
+            "corrupt": false,
+            "extended-l2": true
+        }
+    },
+    "dirty-flag": false
+}

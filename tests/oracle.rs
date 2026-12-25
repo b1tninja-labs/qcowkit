@@ -827,24 +827,7 @@ fn qemu_images_with_features_we_refuse_give_a_named_error() {
         return;
     };
     let dir = Scratch::new("features");
-    let file = dir.file("extl2.qcow2");
-    qemu.run(&[
-        "create",
-        "-f",
-        "qcow2",
-        "-o",
-        "extended_l2=on,cluster_size=16384",
-        &qemu.path(&file),
-        "1M",
-    ]);
-    let image = fs::read(&file).unwrap();
-    let r = Image::open(image.as_slice());
-    assert!(
-        matches!(r, Err(Error::Unsupported(_))),
-        "extended L2: expected Unsupported, got {:?}",
-        r.map(|_| ())
-    );
-
+    // Extended L2 entries are read now; `tests/oracle_extl2.rs` covers them.
     // Newer-but-supported options must still read: lazy refcounts and 64-bit refcounts change only the refcounts.
     let src = read_source(256 * 1024);
     let src_path = dir.file("src.raw");

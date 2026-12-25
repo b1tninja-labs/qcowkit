@@ -24,7 +24,17 @@ qemu-io -f qcow2 -c 'write -P 0xab 0 64k' -c 'write -P 0xcd 128k 64k' -c 'write 
 cp v3.qcow2 corrupt-refcount.qcow2
 RT=$(od -An -t u1 -j 48 -N 8 v3.qcow2 | awk '{print ($1*72057594037927936)+($2*281474976710656)+($3*1099511627776)+($4*4294967296)+($5*16777216)+($6*65536)+($7*256)+$8}')
 printf '\377' | dd of=corrupt-refcount.qcow2 bs=1 seek=$RT conv=notrunc 2>/dev/null
-for f in v2 v3 v3-4k empty overlay compressed prealloc zero corrupt-refcount; do
+# extended L2 entries (incompatible bit 4, subclusters of cluster_size/32): a mix of allocated, zero and unallocated
+# subclusters in one cluster (extl2-16k), whole-cluster allocated and zero clusters, and a 32k-cluster image. The
+# `.raw` next to each is `qemu-img convert -O raw`, the bytes `Image::read_at` must return.
+$Q create -f qcow2 -o extended_l2=on,cluster_size=16384 extl2-16k.qcow2 128k
+qemu-io -f qcow2 -c 'write -P 0xab 512 1k' -c 'write -P 0xcd 20k 512' -c 'write -P 0x11 32k 16k' -c 'write -z 32k 1k' -c 'write -z 5k 512' -c 'write -z 48k 16k' -c 'write -P 0x22 64k 16k' -c 'write -P 0x33 96k 512' extl2-16k.qcow2 >/dev/null
+$Q create -f qcow2 -o extended_l2=on,cluster_size=32768 extl2-32k.qcow2 128k
+qemu-io -f qcow2 -c 'write -P 0xab 2k 2k' -c 'write -P 0xcd 66k 3k' -c 'write -z 3k 1k' extl2-32k.qcow2 >/dev/null
+for f in extl2-16k extl2-32k; do
+  $Q convert -f qcow2 -O raw "$f.qcow2" "$f.raw"
+done
+for f in v2 v3 v3-4k empty overlay compressed prealloc zero corrupt-refcount extl2-16k extl2-32k; do
   $Q info --output=json -U "$f.qcow2" > "$f.info.json" 2>"$f.info.err" || true
   $Q check --output=json -U "$f.qcow2" > "$f.check.json" 2>"$f.check.err" || true
   $Q map --output=json -U "$f.qcow2" > "$f.map.json" 2>"$f.map.err" || true

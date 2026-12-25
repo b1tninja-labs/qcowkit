@@ -16,6 +16,40 @@ pub enum ClusterKind {
     },
 }
 
+/// What the tables say about one subcluster (`Image::map_subcluster`). Without Extended L2 Entries the subcluster is
+/// the whole cluster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubclusterKind {
+    /// Not allocated and not marked zero: the backing file's data if any (the caller's concern), else zeros.
+    Unallocated,
+    /// Reads as zeros; the backing file is not consulted.
+    Zero,
+    /// Allocated; `host_offset` is the byte offset in the image file of the start of this subcluster.
+    Standard {
+        /// Byte offset of the start of the subcluster in the image file.
+        host_offset: u64,
+    },
+}
+
+/// The result of walking the tables for one guest cluster.
+enum Located {
+    Unallocated,
+    Standard {
+        host: u64,
+        zero_flag: bool,
+        bitmap: u64,
+    },
+}
+
+/// A set of all 32 subclusters, as the `u32` halves of the bitmap (`qemuspecs:qcow2@v11.1.4§12¶8`).
+const ALL_SUBCLUSTERS: u32 = u32::MAX;
+
+/// Split the subcluster bitmap into (allocation bits 0-31, zero bits 32-63), `qemuspecs:qcow2@v11.1.4§12¶8`.
+#[allow(clippy::cast_possible_truncation)] // each half is exactly 32 bits
+const fn split_bitmap(bitmap: u64) -> (u32, u32) {
+    (bitmap as u32, (bitmap >> 32) as u32)
+}
+
 /// An opened image: the source and its validated header.
 #[derive(Debug)]
 pub struct Image<S: ByteSource> {
@@ -46,34 +80,110 @@ impl<S: ByteSource> Image<S> {
 
     /// Look up the guest cluster containing `guest_offset`.
     ///
+    /// With Extended L2 Entries (`qemuspecs:qcow2@v11.1.4§12`) a cluster is described by 32 subclusters; the result is
+    /// the common state when all of them agree (all allocated: [`ClusterKind::Standard`]; all reading as zeros:
+    /// [`ClusterKind::Zero`]; none allocated and none zero: [`ClusterKind::Unallocated`]). A cluster whose subclusters
+    /// differ cannot be one [`ClusterKind`] and is [`Error::Unsupported`]; use [`Image::map_subcluster`] for those.
+    ///
     /// # Errors
     /// [`Error::OutOfRange`] past the virtual size, [`Error::Malformed`] for a table entry that breaks the
-    /// specification, [`Error::Unsupported`] for a compressed cluster.
+    /// specification, [`Error::Unsupported`] for a compressed cluster or a cluster of mixed subclusters.
     pub fn map_cluster(&self, guest_offset: u64) -> Result<ClusterKind, Error> {
-        let h = &self.header;
-        if guest_offset >= h.size {
-            return Err(Error::OutOfRange {
-                offset: guest_offset,
-                len: 1,
+        let (host, bitmap) = match self.locate(guest_offset)? {
+            Located::Unallocated => return Ok(ClusterKind::Unallocated),
+            Located::Standard {
+                zero_flag: true, ..
+            } => return Ok(ClusterKind::Zero),
+            Located::Standard {
+                host,
+                zero_flag: false,
+                bitmap,
+            } => (host, bitmap),
+        };
+        if !self.header.has_extended_l2() {
+            return self.standard_or_unallocated(host);
+        }
+        let (alloc, zero) = split_bitmap(bitmap);
+        if alloc == ALL_SUBCLUSTERS {
+            self.checked_host(host)?;
+            Ok(ClusterKind::Standard { host_offset: host })
+        } else if zero == ALL_SUBCLUSTERS {
+            Ok(ClusterKind::Zero)
+        } else if alloc == 0 && zero == 0 {
+            Ok(ClusterKind::Unallocated)
+        } else {
+            Err(Error::Unsupported(
+                "subclusters of one cluster differ (use map_subcluster)",
+            ))
+        }
+    }
+
+    /// Look up the subcluster containing `guest_offset`: the unit that is allocated independently, whose size is
+    /// [`Header::subcluster_size`]. Without Extended L2 Entries that unit is the whole cluster and the answer is
+    /// [`Image::map_cluster`]'s, with `host_offset` moved to the byte of the unit that `guest_offset` rounds down to
+    /// (the unit start).
+    ///
+    /// A subcluster whose allocation bit is clear and whose zero bit is clear is [`SubclusterKind::Unallocated`]: the
+    /// specification sends such reads to the backing file (`qemuspecs:qcow2@v11.1.4§12¶8`), which this crate does not
+    /// read, so [`Image::read_at`] returns zeros for it.
+    ///
+    /// # Errors
+    /// As [`Image::map_cluster`], and [`Error::Malformed`] for a subcluster marked both allocated and zero or an
+    /// allocated subcluster in a cluster with host offset 0.
+    pub fn map_subcluster(&self, guest_offset: u64) -> Result<SubclusterKind, Error> {
+        if !self.header.has_extended_l2() {
+            return Ok(match self.map_cluster(guest_offset)? {
+                ClusterKind::Unallocated => SubclusterKind::Unallocated,
+                ClusterKind::Zero => SubclusterKind::Zero,
+                ClusterKind::Standard { host_offset } => SubclusterKind::Standard { host_offset },
             });
         }
-        // Spec line 41: cluster_bits is at least 9. The upper bound only keeps the shifts below defined; the
-        // header parser applies the crate's own cap.
-        if !(MIN_CLUSTER_BITS..=MAX_CLUSTER_BITS).contains(&h.cluster_bits) {
-            return Err(Error::Malformed("cluster_bits"));
+        let (host, bitmap) = match self.locate(guest_offset)? {
+            Located::Unallocated => return Ok(SubclusterKind::Unallocated),
+            Located::Standard { host, bitmap, .. } => (host, bitmap),
+        };
+        let (alloc, zero) = split_bitmap(bitmap);
+        let sub_size = self.header.subcluster_size();
+        // `u32` bit index of the subcluster: bit x is subcluster x (§12¶8, "Bits are assigned starting from the least
+        // significant one"). The index is below 32 because the cluster offset is below the cluster size.
+        let index = (guest_offset & (self.header.cluster_size() - 1)) / sub_size;
+        let bit = 1u32 << index;
+        if alloc & bit != 0 {
+            let start = host
+                .checked_add(index * sub_size)
+                .ok_or(Error::Malformed("subcluster host offset"))?;
+            self.checked_host(start)?;
+            Ok(SubclusterKind::Standard { host_offset: start })
+        } else if zero & bit != 0 {
+            Ok(SubclusterKind::Zero)
+        } else {
+            Ok(SubclusterKind::Unallocated)
         }
-        let cluster_size = 1u64 << h.cluster_bits;
-        // Spec lines 534-540: l2_entries = cluster_size / sizeof(uint64_t); l2_index and l1_index follow.
-        let l2_entries = cluster_size / ENTRY_SIZE;
-        let cluster_index = guest_offset >> h.cluster_bits;
-        let l2_index = cluster_index % l2_entries;
-        let l1_index = cluster_index / l2_entries;
-        // Spec lines 511-622 are silent on an l1_index at or past l1_size (the header says only that l1_size is the
-        // number of entries, line 70); the spec gives no "unallocated" reading for it, so it is Malformed.
-        if l1_index >= u64::from(h.l1_size) {
-            return Err(Error::Malformed("L1 index past l1_size"));
-        }
+    }
 
+    /// The standard-descriptor reading of a host offset in an image without Extended L2 Entries.
+    fn standard_or_unallocated(&self, host: u64) -> Result<ClusterKind, Error> {
+        if host == 0 {
+            // Lines 592-595: offset 0 with bit 63 clear is unallocated; offset 0 with bit 63 set is only allowed with
+            // an external data file, which this release refuses. `locate` has already rejected the second case.
+            return Ok(ClusterKind::Unallocated);
+        }
+        self.checked_host(host)?;
+        Ok(ClusterKind::Standard { host_offset: host })
+    }
+
+    /// A cluster (or subcluster) may be cut short at the end of the file (a sparse tail); only its start must be
+    /// inside.
+    fn checked_host(&self, host: u64) -> Result<(), Error> {
+        if host >= self.src.len() {
+            return Err(Error::Malformed("host cluster outside the source"));
+        }
+        Ok(())
+    }
+
+    /// The offset of the L2 table for `l1_index`, or `None` when the L1 entry says there is none.
+    fn l2_table_offset(&self, l1_index: u64, cluster_size: u64) -> Result<Option<u64>, Error> {
+        let h = &self.header;
         let l1_pos = h
             .l1_table_offset
             .checked_add(
@@ -92,7 +202,7 @@ impl<S: ByteSource> Image<S> {
         let l2_off = l1 & OFFSET_MASK;
         if l2_off == 0 {
             // Lines 550-554: offset 0 means the L2 table and every cluster it describes are unallocated.
-            return Ok(ClusterKind::Unallocated);
+            return Ok(None);
         }
         // Lines 550-552: aligned to a cluster boundary.
         if l2_off & (cluster_size - 1) != 0 {
@@ -105,12 +215,59 @@ impl<S: ByteSource> Image<S> {
         if l2_end > self.src.len() {
             return Err(Error::Malformed("L2 table outside the source"));
         }
+        Ok(Some(l2_off))
+    }
 
-        let l2_pos = l2_off + l2_index * ENTRY_SIZE; // inside the table just checked, cannot overflow
+    /// Walk L1 and L2 for the cluster containing `guest_offset` and validate the descriptor.
+    fn locate(&self, guest_offset: u64) -> Result<Located, Error> {
+        let h = &self.header;
+        if guest_offset >= h.size {
+            return Err(Error::OutOfRange {
+                offset: guest_offset,
+                len: 1,
+            });
+        }
+        // Spec line 41: cluster_bits is at least 9. The upper bound only keeps the shifts below defined; the
+        // header parser applies the crate's own cap.
+        if !(MIN_CLUSTER_BITS..=MAX_CLUSTER_BITS).contains(&h.cluster_bits) {
+            return Err(Error::Malformed("cluster_bits"));
+        }
+        let extended = h.has_extended_l2();
+        // `qemuspecs:qcow2@v11.1.4§1`: an image with Extended L2 Entries has cluster_bits of at least 14 (a header
+        // from `Image::from_parts` is not validated, so check it here too).
+        if extended && h.cluster_bits < 14 {
+            return Err(Error::Malformed("cluster_bits below 14 with extended L2"));
+        }
+        let cluster_size = 1u64 << h.cluster_bits;
+        // Spec lines 534-540: l2_entries = cluster_size / sizeof(uint64_t); with Extended L2 Entries the entry is
+        // 128 bits (`qemuspecs:qcow2@v11.1.4§12¶3`): l2_entries = cluster_size / (2 * sizeof(uint64_t)). Either way
+        // the table is exactly one cluster (§11).
+        let l2_entry_size = if extended { 2 * ENTRY_SIZE } else { ENTRY_SIZE };
+        let l2_entries = cluster_size / l2_entry_size;
+        let cluster_index = guest_offset >> h.cluster_bits;
+        let l2_index = cluster_index % l2_entries;
+        let l1_index = cluster_index / l2_entries;
+        // Spec lines 511-622 are silent on an l1_index at or past l1_size (the header says only that l1_size is the
+        // number of entries, line 70); the spec gives no "unallocated" reading for it, so it is Malformed.
+        if l1_index >= u64::from(h.l1_size) {
+            return Err(Error::Malformed("L1 index past l1_size"));
+        }
+
+        let Some(l2_off) = self.l2_table_offset(l1_index, cluster_size)? else {
+            return Ok(Located::Unallocated);
+        };
+        let l2_pos = l2_off + l2_index * l2_entry_size; // inside the table just checked, cannot overflow
         let l2 = self.entry(l2_pos, "L2 entry outside the source")?;
+        // The second 64 bits of an extended entry: the subcluster allocation bitmap (§12¶6-8).
+        let bitmap = if extended {
+            self.entry(l2_pos + ENTRY_SIZE, "L2 entry outside the source")?
+        } else {
+            0
+        };
 
         // Spec lines 561-576 (L2 entry): bit 62 selects the compressed descriptor, which this release refuses
-        // (ROADMAP D3). Its layout differs, so the standard descriptor's reserved bits do not apply to it.
+        // (ROADMAP D3). Its layout differs, so the standard descriptor's reserved bits do not apply to it. A
+        // compressed cluster has no subclusters (§12¶2) and its bitmap field is reserved, so it is not read either.
         if l2 & L2_COMPRESSED != 0 {
             return Err(Error::Unsupported("compressed cluster"));
         }
@@ -120,35 +277,58 @@ impl<S: ByteSource> Image<S> {
             return Err(Error::Malformed("reserved bits set in an L2 entry"));
         }
         let host = l2 & OFFSET_MASK;
-        let zero = l2 & L2_ZERO != 0;
-        // Lines 586-587: with version 2 the zero flag is always 0.
-        if zero && h.version < 3 {
-            return Err(Error::Malformed("zero flag set in a version 2 image"));
+        let zero_flag = l2 & L2_ZERO != 0;
+        // Lines 586-587: with version 2 or with extended L2 entries the zero flag is always 0.
+        if zero_flag && (h.version < 3 || extended) {
+            return Err(Error::Malformed(if extended {
+                "zero flag set with extended L2 entries"
+            } else {
+                "zero flag set in a version 2 image"
+            }));
         }
         // Lines 591-592: the host offset is aligned to a cluster boundary (a zero cluster may carry a preallocation).
         if host & (cluster_size - 1) != 0 {
             return Err(Error::Malformed("host cluster offset not cluster aligned"));
         }
-        if zero {
+        if extended {
+            // §12¶8: a subcluster marked both allocated and reading as zeros breaks "the allocation status bit must
+            // be unset".
+            let (alloc, zero) = split_bitmap(bitmap);
+            if alloc & zero != 0 {
+                return Err(Error::Malformed(
+                    "subcluster both allocated and reading as zeros",
+                ));
+            }
+            // §12¶8: an allocated subcluster needs a valid host cluster offset; 0 is not one without an external
+            // data file, which this release refuses.
+            if alloc != 0 && host == 0 {
+                return Err(Error::Malformed(
+                    "allocated subcluster in a cluster with host offset 0",
+                ));
+            }
+        }
+        if zero_flag {
             // Lines 580-585: reads as zeros, host offset unused for reading, backing file not consulted.
-            return Ok(ClusterKind::Zero);
+            return Ok(Located::Standard {
+                host,
+                zero_flag,
+                bitmap,
+            });
         }
-        if host == 0 {
-            // Lines 592-595: offset 0 with bit 63 clear is unallocated; offset 0 with bit 63 set is only allowed with
-            // an external data file, which this release refuses.
-            return if l2 & L2_COPIED == 0 {
-                Ok(ClusterKind::Unallocated)
-            } else {
-                Err(Error::Malformed(
-                    "host offset 0 with the copied bit (external data file)",
-                ))
-            };
+        if host == 0 && l2 & L2_COPIED != 0 {
+            // Lines 592-595: offset 0 with bit 63 set is only allowed with an external data file, refused here.
+            return Err(Error::Malformed(
+                "host offset 0 with the copied bit (external data file)",
+            ));
         }
-        // A cluster may be cut short at the end of the file (a sparse tail); only its start must be inside.
-        if host >= self.src.len() {
-            return Err(Error::Malformed("host cluster outside the source"));
+        if host == 0 && !extended {
+            return Ok(Located::Unallocated);
         }
-        Ok(ClusterKind::Standard { host_offset: host })
+        Ok(Located::Standard {
+            host,
+            zero_flag,
+            bitmap,
+        })
     }
 
     /// Fill `buf` with the guest bytes at `guest_offset`; unallocated and zero clusters read as zeros here (the backing
@@ -171,7 +351,13 @@ impl<S: ByteSource> Image<S> {
         if buf.is_empty() {
             return Ok(());
         }
-        let cluster_size = 1u64 << self.header.cluster_bits.min(MAX_CLUSTER_BITS);
+        // The unit that is mapped independently: a subcluster with Extended L2 Entries, else the cluster.
+        let unit = if self.header.has_extended_l2() {
+            self.header.subcluster_size()
+        } else {
+            1u64 << self.header.cluster_bits.min(MAX_CLUSTER_BITS)
+        };
+        let cluster_size = unit;
         let mut pos = guest_offset;
         let mut done = 0usize;
         while done < buf.len() {
@@ -180,9 +366,9 @@ impl<S: ByteSource> Image<S> {
             let left = (buf.len() - done) as u64;
             let n = usize::try_from(room.min(left)).map_err(|_| out)?;
             let chunk = &mut buf[done..done + n];
-            match self.map_cluster(pos)? {
-                ClusterKind::Unallocated | ClusterKind::Zero => chunk.fill(0),
-                ClusterKind::Standard { host_offset } => {
+            match self.map_subcluster(pos)? {
+                SubclusterKind::Unallocated | SubclusterKind::Zero => chunk.fill(0),
+                SubclusterKind::Standard { host_offset } => {
                     let from = host_offset
                         .checked_add(within)
                         .ok_or(Error::Malformed("host offset"))?;

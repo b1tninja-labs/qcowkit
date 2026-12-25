@@ -26,7 +26,7 @@ pub use backing::Backing;
 pub use error::Error;
 pub use header::Header;
 pub use layout::{Layout, Params};
-pub use mapping::{ClusterKind, Image};
+pub use mapping::{ClusterKind, Image, SubclusterKind};
 pub use sink::ByteSink;
 pub use source::ByteSource;
 pub use writer::{Options, ZeroClusters, convert, convert_with};
