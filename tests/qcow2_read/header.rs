@@ -244,11 +244,47 @@ fn external_data_file_is_refused() {
     assert!(matches!(parse(&b), Err(Error::Unsupported(m)) if m.contains("external data")));
 }
 
+/// `qemuspecs:qcow2@v11.1.4§1`: incompatible bit 4 is Extended L2 Entries; it is read, not refused, and the header
+/// reports the subcluster size (§12¶2: 32 subclusters per cluster).
 #[test]
-fn extended_l2_is_refused() {
+fn extended_l2_is_accepted() {
     let mut b = v3();
     put64(&mut b, 72, 1 << 4);
-    assert!(matches!(parse(&b), Err(Error::Unsupported(m)) if m.contains("extended L2")));
+    let h = parse(&b).expect("extended L2 header");
+    assert!(h.has_extended_l2());
+    assert_eq!(h.cluster_size(), 65536);
+    assert_eq!(h.subcluster_size(), 65536 / 32);
+    // Without the bit the allocation unit is the whole cluster.
+    assert!(!parse(&v3()).unwrap().has_extended_l2());
+    assert_eq!(parse(&v3()).unwrap().subcluster_size(), 65536);
+}
+
+/// `qemuspecs:qcow2@v11.1.4§1` (`cluster_bits` note): with Extended L2 Entries `cluster_bits` is at least 14.
+#[test]
+fn extended_l2_needs_cluster_bits_of_14() {
+    for (bits, ok) in [(13u32, false), (14, true)] {
+        let mut b = v3();
+        put64(&mut b, 72, 1 << 4);
+        put32(&mut b, 20, bits);
+        // Cluster-aligned table offsets for the smaller cluster.
+        put64(&mut b, 40, 0x4000);
+        put64(&mut b, 48, 0x8000);
+        let r = parse(&b);
+        if ok {
+            assert!(r.is_ok(), "{r:?}");
+        } else {
+            assert!(
+                matches!(r, Err(Error::Malformed(m)) if m.contains("cluster_bits")),
+                "{r:?}"
+            );
+        }
+    }
+    // The same cluster_bits is fine without the bit.
+    let mut b = v3();
+    put32(&mut b, 20, 13);
+    put64(&mut b, 40, 0x4000);
+    put64(&mut b, 48, 0x8000);
+    assert!(parse(&b).is_ok());
 }
 
 #[test]

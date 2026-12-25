@@ -34,6 +34,24 @@ impl Header {
         1 << self.cluster_bits
     }
 
+    /// Whether the image uses Extended L2 Entries (incompatible feature bit 4, `qemuspecs:qcow2@v11.1.4§12`).
+    #[must_use]
+    pub const fn has_extended_l2(&self) -> bool {
+        self.incompatible_features & INCOMPAT_EXTENDED_L2 != 0
+    }
+
+    /// The size in bytes of the unit that is allocated independently: one subcluster for an image with Extended L2
+    /// Entries (the cluster size divided by the 32 subclusters of `qemuspecs:qcow2@v11.1.4§12¶2`), else the whole
+    /// cluster. Only meaningful for a header that [`Header::parse`] accepted.
+    #[must_use]
+    pub const fn subcluster_size(&self) -> u64 {
+        if self.has_extended_l2() {
+            self.cluster_size() / SUBCLUSTERS_PER_CLUSTER
+        } else {
+            self.cluster_size()
+        }
+    }
+
     /// Parse and validate the header at offset 0 of `src`.
     ///
     /// Reads at most 105 bytes into fixed stack buffers; no value from the file sizes an allocation.
@@ -116,7 +134,8 @@ impl Header {
         if self.incompatible_features & INCOMPAT_CORRUPT != 0 {
             return Err(Error::Unsupported("corrupt bit set"));
         }
-        // Bits 2, 3 and 4 are defined by the spec but refused by this release (ROADMAP D3).
+        // Bits 2 and 3 are defined by the spec but refused by this release (ROADMAP D3). Bit 4 (extended L2 entries,
+        // `qemuspecs:qcow2@v11.1.4§12`) is read; see the cluster_bits check below.
         if self.incompatible_features & INCOMPAT_EXTERNAL_DATA != 0 {
             return Err(Error::Unsupported("external data file"));
         }
@@ -125,8 +144,11 @@ impl Header {
                 "compression type bit (non-deflate compression)",
             ));
         }
-        if self.incompatible_features & INCOMPAT_EXTENDED_L2 != 0 {
-            return Err(Error::Unsupported("extended L2 entries"));
+        // `qemuspecs:qcow2@v11.1.4§1` (cluster_bits note): with Extended L2 Entries cluster_bits must be at least 14.
+        if self.has_extended_l2() && self.cluster_bits < EXTENDED_L2_MIN_CLUSTER_BITS {
+            return Err(Error::Malformed(
+                "extended L2 entries need cluster_bits of at least 14",
+            ));
         }
         // Lines 218-235 (notably 224-227): without the compression type bit the field must be absent or zero.
         if self.compression_type != 0 {
@@ -227,6 +249,10 @@ const INCOMPAT_EXTERNAL_DATA: u64 = 1 << 2;
 const INCOMPAT_COMPRESSION_TYPE: u64 = 1 << 3;
 /// Lines 126-130, bit 4.
 const INCOMPAT_EXTENDED_L2: u64 = 1 << 4;
+/// `qemuspecs:qcow2@v11.1.4§1`: the smallest `cluster_bits` of an image with Extended L2 Entries.
+const EXTENDED_L2_MIN_CLUSTER_BITS: u32 = 14;
+/// `qemuspecs:qcow2@v11.1.4§12¶2`: standard clusters are divided into 32 subclusters.
+pub(crate) const SUBCLUSTERS_PER_CLUSTER: u64 = 32;
 /// Bits 0 to 4 are defined; bits 5 to 63 are reserved (line 131). Bit 0 is the dirty bit, accepted for
 /// reading because nothing here consults refcounts.
 const KNOWN_INCOMPATIBLE: u64 = 0b1_1111;
