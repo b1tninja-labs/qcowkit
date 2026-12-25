@@ -53,6 +53,8 @@ runs on 2026-12-21, except `zero.qcow2`, rebuilt after the fix below).
 
 Images: `v2` (compat 0.10), `v3`, `v3-4k` (4 KiB clusters), `empty`, `overlay` (backing `v3.qcow2`), `compressed` (two
 compressed clusters, `map` shows `compressed: true`), `prealloc` (metadata), `zero`, `corrupt-refcount`.
+`comp-512`, `comp-4k` and `comp-extl2-16k` (2026-12-25; `convert -c` of one deterministic 69 KB source, cluster sizes 512 and
+4096 and 16384 with extended L2 entries) with the `.raw` that `qemu-img convert -O raw` made of each and the `.check.json`.
 
 Findings: `corrupt-refcount` gives `check-errors` 7 and `corruptions` 1 with a "refcount block 0 is outside image"
 message (`corrupt-refcount.check.err`). The first `zero` fixture, written with `qemu-img write`, which does not exist,

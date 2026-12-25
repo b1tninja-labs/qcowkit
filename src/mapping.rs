@@ -1,6 +1,8 @@
 //! L1 and L2 lookup and reads (`qcow2.read`; `qemuspecs:qcow2@v11.1.4§11`; line numbers below are those of `qcow2.rst` at v11.1.4).
 
-use crate::{ByteSource, Error, Header};
+use crate::{ByteSource, Error, Header, inflate, zstd};
+use alloc::vec;
+use alloc::vec::Vec;
 
 /// What the L1 and L2 tables say about one guest cluster.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,6 +15,15 @@ pub enum ClusterKind {
     Standard {
         /// Byte offset of the host cluster in the image file.
         host_offset: u64,
+    },
+    /// A compressed cluster (`qemuspecs:qcow2@v11.1.4§11`, bit 62): the cluster's data is compressed in the host
+    /// bytes `host_offset..host_offset + size`.
+    Compressed {
+        /// Byte offset in the image file of the compressed data; usually not aligned to a sector or a cluster.
+        host_offset: u64,
+        /// The bytes the descriptor says the compressed data may span, through the end of its last 512-byte sector:
+        /// `(additional sectors + 1) * 512 - (host_offset % 512)`. The data itself ends earlier.
+        size: u64,
     },
 }
 
@@ -29,11 +40,23 @@ pub enum SubclusterKind {
         /// Byte offset of the start of the subcluster in the image file.
         host_offset: u64,
     },
+    /// The cluster is compressed (`qemuspecs:qcow2@v11.1.4§12` says compressed clusters have no subclusters, so every
+    /// subcluster of the cluster reports this); the fields are those of [`ClusterKind::Compressed`].
+    Compressed {
+        /// Byte offset in the image file of the compressed data.
+        host_offset: u64,
+        /// The bytes the descriptor says the compressed data may span.
+        size: u64,
+    },
 }
 
 /// The result of walking the tables for one guest cluster.
 enum Located {
     Unallocated,
+    Compressed {
+        host: u64,
+        size: u64,
+    },
     Standard {
         host: u64,
         zero_flag: bool,
@@ -86,11 +109,17 @@ impl<S: ByteSource> Image<S> {
     /// differ cannot be one [`ClusterKind`] and is [`Error::Unsupported`]; use [`Image::map_subcluster`] for those.
     ///
     /// # Errors
-    /// [`Error::OutOfRange`] past the virtual size, [`Error::Malformed`] for a table entry that breaks the
-    /// specification, [`Error::Unsupported`] for a compressed cluster or a cluster of mixed subclusters.
+    /// [`Error::OutOfRange`] past the virtual size, [`Error::Malformed`] for a table entry (a compressed descriptor
+    /// included) that breaks the specification, [`Error::Unsupported`] for a cluster of mixed subclusters.
     pub fn map_cluster(&self, guest_offset: u64) -> Result<ClusterKind, Error> {
         let (host, bitmap) = match self.locate(guest_offset)? {
             Located::Unallocated => return Ok(ClusterKind::Unallocated),
+            Located::Compressed { host, size } => {
+                return Ok(ClusterKind::Compressed {
+                    host_offset: host,
+                    size,
+                });
+            }
             Located::Standard {
                 zero_flag: true, ..
             } => return Ok(ClusterKind::Zero),
@@ -136,10 +165,19 @@ impl<S: ByteSource> Image<S> {
                 ClusterKind::Unallocated => SubclusterKind::Unallocated,
                 ClusterKind::Zero => SubclusterKind::Zero,
                 ClusterKind::Standard { host_offset } => SubclusterKind::Standard { host_offset },
+                ClusterKind::Compressed { host_offset, size } => {
+                    SubclusterKind::Compressed { host_offset, size }
+                }
             });
         }
         let (host, bitmap) = match self.locate(guest_offset)? {
             Located::Unallocated => return Ok(SubclusterKind::Unallocated),
+            Located::Compressed { host, size } => {
+                return Ok(SubclusterKind::Compressed {
+                    host_offset: host,
+                    size,
+                });
+            }
             Located::Standard { host, bitmap, .. } => (host, bitmap),
         };
         let (alloc, zero) = split_bitmap(bitmap);
@@ -265,11 +303,16 @@ impl<S: ByteSource> Image<S> {
             0
         };
 
-        // Spec lines 561-576 (L2 entry): bit 62 selects the compressed descriptor, which this release refuses
-        // (ROADMAP D3). Its layout differs, so the standard descriptor's reserved bits do not apply to it. A
-        // compressed cluster has no subclusters (§12¶2) and its bitmap field is reserved, so it is not read either.
+        // `qemuspecs:qcow2@v11.1.4§11` (L2 entry): bit 62 selects the compressed descriptor, whose layout differs from the
+        // standard one, so the standard descriptor's reserved bits do not apply to it. A compressed cluster has no
+        // subclusters (§12¶2) and its bitmap field is reserved, set to 0.
         if l2 & L2_COMPRESSED != 0 {
-            return Err(Error::Unsupported("compressed cluster"));
+            if bitmap != 0 {
+                return Err(Error::Malformed(
+                    "compressed cluster with a nonzero subcluster bitmap",
+                ));
+            }
+            return self.compressed(l2);
         }
         // Lines 578-597 (standard descriptor): bit 0 zero flag, bits 1-8 and 56-61 reserved and set to 0, bits 9-55
         // host cluster offset.
@@ -331,6 +374,49 @@ impl<S: ByteSource> Image<S> {
         })
     }
 
+    /// Decode a compressed cluster descriptor (`qemuspecs:qcow2@v11.1.4§11`, "Compressed Clusters Descriptor").
+    ///
+    /// With `x = 62 - (cluster_bits - 8)`, bits 0 to x-1 are the host offset (bits above 55 must be 0) and bits x to 61
+    /// the number of additional 512-byte sectors; the compressed data starts at the offset and spans at most to the end
+    /// of the last of those sectors. Bit 63 is documented as 0 for compressed clusters; a set bit is not acted on.
+    fn compressed(&self, l2: u64) -> Result<Located, Error> {
+        let cb = self.header.cluster_bits;
+        // Bounds the buffers a compressed read allocates to twice the cluster size, 4 MiB at most; the header parser
+        // enforces the same cap, a header from `Image::from_parts` is not validated.
+        if cb > COMPRESSED_MAX_CLUSTER_BITS {
+            return Err(Error::TooLarge("cluster_bits above 21 (2 MB clusters)"));
+        }
+        let x = 62 - (cb - 8);
+        let host = l2 & ((1u64 << x) - 1);
+        // "If cluster_bits is small enough that this field includes bits beyond 55, those upper bits must be set to 0."
+        if host >> 56 != 0 {
+            return Err(Error::Malformed(
+                "compressed cluster offset has bits above 55",
+            ));
+        }
+        let extra_sectors = (l2 >> x) & ((1u64 << (62 - x)) - 1);
+        let size = (extra_sectors + 1) * COMPRESSED_SECTOR - (host % COMPRESSED_SECTOR);
+        self.checked_host(host)?;
+        Ok(Located::Compressed { host, size })
+    }
+
+    /// Decompress the compressed cluster whose data is described by `host` and `size` into `out`, which is exactly one
+    /// cluster. The bytes are decoded by the image's compression type (`qemuspecs:qcow2@v11.1.4§2`): 0 deflate
+    /// without a zlib header, 1 zstd.
+    fn decompress(&self, host: u64, size: u64, out: &mut [u8]) -> Result<(), Error> {
+        // The data may run to the end of the file; a descriptor reaching past it is read as far as the file goes and
+        // the decoder then finds a stream that is cut short.
+        let avail = self.src.len().saturating_sub(host).min(size);
+        let n = usize::try_from(avail).map_err(|_| Error::TooLarge("compressed cluster"))?;
+        let mut data = vec![0u8; n];
+        self.src.read_at(host, &mut data)?;
+        match self.header.compression_type {
+            0 => inflate::inflate(&data, out),
+            1 => zstd::decompress(&data, out),
+            _ => Err(Error::Unsupported("unknown compression_type")),
+        }
+    }
+
     /// Fill `buf` with the guest bytes at `guest_offset`; unallocated and zero clusters read as zeros here (the backing
     /// file is the caller's concern). A standard cluster cut short by the end of the source reads zeros past it.
     ///
@@ -360,6 +446,8 @@ impl<S: ByteSource> Image<S> {
         let cluster_size = unit;
         let mut pos = guest_offset;
         let mut done = 0usize;
+        // The last compressed cluster decoded, so reads that stay inside it decode it once.
+        let mut cached: Option<(u64, Vec<u8>)> = None;
         while done < buf.len() {
             let within = pos & (cluster_size - 1);
             let room = cluster_size - within;
@@ -368,6 +456,22 @@ impl<S: ByteSource> Image<S> {
             let chunk = &mut buf[done..done + n];
             match self.map_subcluster(pos)? {
                 SubclusterKind::Unallocated | SubclusterKind::Zero => chunk.fill(0),
+                SubclusterKind::Compressed { host_offset, size } => {
+                    let cluster = pos >> self.header.cluster_bits;
+                    if cached.as_ref().is_none_or(|(c, _)| *c != cluster) {
+                        let len = usize::try_from(1u64 << self.header.cluster_bits)
+                            .map_err(|_| Error::TooLarge("cluster size"))?;
+                        let mut data = vec![0u8; len];
+                        self.decompress(host_offset, size, &mut data)?;
+                        cached = Some((cluster, data));
+                    }
+                    if let Some((_, data)) = &cached {
+                        // The offset inside the cluster, which a subcluster-sized `within` does not give.
+                        let at = usize::try_from(pos & ((1u64 << self.header.cluster_bits) - 1))
+                            .map_err(|_| out)?;
+                        chunk.copy_from_slice(&data[at..at + n]);
+                    }
+                }
                 SubclusterKind::Standard { host_offset } => {
                     let from = host_offset
                         .checked_add(within)
@@ -410,6 +514,10 @@ const OFFSET_MASK: u64 = ((1u64 << 56) - 1) & !((1u64 << 9) - 1);
 const L1_RESERVED: u64 = ((1u64 << 9) - 1) | (0x7f << 56);
 /// L2 entry bit 62: compressed (line 565).
 const L2_COMPRESSED: u64 = 1 << 62;
+/// `qemuspecs:qcow2@v11.1.4§11`: compressed data is counted in 512-byte sectors.
+const COMPRESSED_SECTOR: u64 = 512;
+/// A compressed read allocates at most `2 << cluster_bits` bytes; this is the crate's 2 MB cluster cap.
+const COMPRESSED_MAX_CLUSTER_BITS: u32 = 21;
 /// L2 entry bit 63: refcount exactly one (line 568).
 const L2_COPIED: u64 = 1 << 63;
 /// Standard descriptor bit 0: reads as zeros (line 580).

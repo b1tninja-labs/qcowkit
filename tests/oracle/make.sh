@@ -34,6 +34,21 @@ qemu-io -f qcow2 -c 'write -P 0xab 2k 2k' -c 'write -P 0xcd 66k 3k' -c 'write -z
 for f in extl2-16k extl2-32k; do
   $Q convert -f qcow2 -O raw "$f.qcow2" "$f.raw"
 done
+# compressed clusters (`convert -c`, deflate, the default compression type; `qemuspecs:qcow2@v11.1.4§11`): `comp.raw` is
+# deterministic and mixes a zero cluster, repeated text, hex digests and numbers, and its length is not a cluster
+# multiple. One image per descriptor shape: 512-byte clusters (the sector count is one bit wide), 4 KiB clusters, and
+# 16 KiB clusters with extended L2 entries. The `.raw` next to each is `qemu-img convert -O raw`, the bytes
+# `Image::read_at` must return; the `.check.json` is `qemu-img check --output=json`.
+{ head -c 4096 /dev/zero; yes 'compressed cluster of qcow2' | head -c 20000
+  i=0; while [ $i -lt 400 ]; do echo $i | sha256sum; i=$((i+1)); done; seq 1 4000; } > comp.raw
+$Q convert -c -f raw -O qcow2 -o compat=1.1,cluster_size=512 comp.raw comp-512.qcow2
+$Q convert -c -f raw -O qcow2 -o compat=1.1,cluster_size=4096 comp.raw comp-4k.qcow2
+$Q convert -c -f raw -O qcow2 -o extended_l2=on,cluster_size=16384 comp.raw comp-extl2-16k.qcow2
+for f in comp-512 comp-4k comp-extl2-16k; do
+  $Q convert -f qcow2 -O raw "$f.qcow2" "$f.raw"
+  $Q check --output=json -U "$f.qcow2" > "$f.check.json" 2>"$f.check.err" || true
+done
+rm -f comp.raw
 for f in v2 v3 v3-4k empty overlay compressed prealloc zero corrupt-refcount extl2-16k extl2-32k; do
   $Q info --output=json -U "$f.qcow2" > "$f.info.json" 2>"$f.info.err" || true
   $Q check --output=json -U "$f.qcow2" > "$f.check.json" 2>"$f.check.err" || true

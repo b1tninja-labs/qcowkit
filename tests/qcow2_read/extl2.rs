@@ -246,13 +246,51 @@ fn contradictory_entries_are_malformed() {
 }
 
 #[test]
-fn compressed_clusters_stay_unsupported() {
-    // Even with a bitmap field that would be nonsense for a compressed cluster (reserved, §12¶8).
-    let img = image(0, COMPRESSED | DATA as u64, u64::MAX);
-    assert!(matches!(img.map_cluster(0), Err(Error::Unsupported(_))));
-    assert!(matches!(img.map_subcluster(0), Err(Error::Unsupported(_))));
+fn compressed_clusters_have_no_subclusters() {
+    // §12¶2: a compressed cluster has no subclusters and is described as in an image without the feature; the bitmap
+    // field is reserved (§12, "Subcluster Allocation Bitmap (for compressed clusters)"). cluster_bits 14: x = 56, the
+    // sector count is bits 56-61. Data: a stored deflate block of one cluster, at DATA.
+    let plain: Vec<u8> = (0..CS).map(|i| u8::try_from(i % 251).unwrap()).collect();
+    let n = u16::try_from(CS).unwrap();
+    let mut stream = vec![1u8];
+    stream.extend_from_slice(&n.to_le_bytes());
+    stream.extend_from_slice(&(!n).to_le_bytes());
+    stream.extend_from_slice(&plain);
+    let extra = ((stream.len() - 1) / 512) as u64;
+    let d = COMPRESSED | (extra << 56) | DATA as u64;
+    let mut f = image_bytes(0, d, 0);
+    f.resize(DATA + stream.len(), 0);
+    f[DATA..DATA + stream.len()].copy_from_slice(&stream);
+    let img = Image::from_parts(Mem(f.clone()), header(1 << 24, 1));
+    let kind = ClusterKind::Compressed {
+        host_offset: DATA as u64,
+        size: (extra + 1) * 512,
+    };
+    assert_eq!(img.map_cluster(0), Ok(kind));
+    // Every subcluster reports the compressed cluster.
+    for k in [0, 1, 31] {
+        assert_eq!(
+            sub(&img, 0, k),
+            Ok(SubclusterKind::Compressed {
+                host_offset: DATA as u64,
+                size: (extra + 1) * 512
+            }),
+            "subcluster {k}"
+        );
+    }
+    let mut got = vec![0u8; CS];
+    img.read_at(0, &mut got).unwrap();
+    assert_eq!(got, plain);
+    // A read that starts in the middle of a subcluster and runs across several.
+    let mut part = vec![0u8; 3 * SUB];
+    img.read_at(SUB as u64 + 7, &mut part).unwrap();
+    assert_eq!(part, plain[SUB + 7..SUB + 7 + 3 * SUB]);
+    // A nonzero bitmap in a compressed cluster breaks "Reserved (set to 0)".
+    let bad = image(0, d, u64::MAX);
+    assert!(matches!(bad.map_cluster(0), Err(Error::Malformed(_))));
+    assert!(matches!(bad.map_subcluster(0), Err(Error::Malformed(_))));
     let mut b = [0u8; 4];
-    assert!(matches!(img.read_at(0, &mut b), Err(Error::Unsupported(_))));
+    assert!(matches!(bad.read_at(0, &mut b), Err(Error::Malformed(_))));
 }
 
 #[test]

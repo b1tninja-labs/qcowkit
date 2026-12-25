@@ -2,7 +2,7 @@
 //!
 //! The caller supplies bytes through [`ByteSource`]; the crate never opens a file, reads a clock or draws randomness.
 //! Hostile input fails with an [`Error`], never an abort or an unbounded allocation. The first release refuses
-//! compression, encryption, extended L2 entries, external data files and snapshots (ROADMAP D3).
+//! encryption and external data files (ROADMAP D3); compressed clusters are read.
 #![no_std]
 
 extern crate alloc;

@@ -227,14 +227,44 @@ fn compression_type_read_only_past_offset_104() {
     ));
 }
 
-#[test]
-fn compression_type_bit_is_refused() {
+/// A version 3 header with the compression type bit (incompatible bit 3) set, `header_length` 112 and `ct` at offset 104.
+fn with_compression_type(ct: u8) -> [u8; 112] {
     let mut b = v3();
     put64(&mut b, 72, 1 << 3);
-    b[104] = 1;
-    assert!(matches!(parse(&b), Err(Error::Unsupported(m)) if m.contains("compression")));
-    b[104] = 0; // bit set but field zero is also invalid; refused either way
-    assert!(matches!(parse(&b), Err(Error::Unsupported(_))));
+    put32(&mut b, 100, 112);
+    b[104] = ct;
+    b
+}
+
+#[test]
+fn compression_type_bit_accepts_zstd() {
+    // `qemuspecs:qcow2@v11.1.4§2`: with the bit set the field must be present and non-zero; 1 is zstd.
+    let h = parse(&with_compression_type(1)).unwrap();
+    assert_eq!(h.compression_type, 1);
+    assert_eq!(h.incompatible_features, 1 << 3);
+}
+
+#[test]
+fn compression_type_bit_needs_a_nonzero_field() {
+    // Bit set, field zero.
+    assert!(matches!(
+        parse(&with_compression_type(0)),
+        Err(Error::Malformed(m)) if m.contains("compression_type")
+    ));
+    // Bit set, field absent (header_length 104).
+    let mut b = with_compression_type(1);
+    put32(&mut b, 100, 104);
+    assert!(matches!(parse(&b[..104]), Err(Error::Malformed(_))));
+}
+
+#[test]
+fn unknown_compression_types_are_unsupported() {
+    for ct in [2u8, 3, 0x80, 0xff] {
+        assert!(
+            matches!(parse(&with_compression_type(ct)), Err(Error::Unsupported(m)) if m.contains("compression_type")),
+            "type {ct}"
+        );
+    }
 }
 
 #[test]

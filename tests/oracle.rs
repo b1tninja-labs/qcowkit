@@ -771,8 +771,8 @@ fn qemu_zero_flag_and_unallocated_clusters_read_as_qemu_does() {
 }
 
 #[test]
-fn qemu_compressed_images_are_refused_cleanly() {
-    let Some(qemu) = tool_or_skip("qemu_compressed_images_are_refused_cleanly", "qemu-img") else {
+fn qemu_compressed_images_read_through_image() {
+    let Some(qemu) = tool_or_skip("qemu_compressed_images_read_through_image", "qemu-img") else {
         return;
     };
     let dir = Scratch::new("compressed");
@@ -796,22 +796,16 @@ fn qemu_compressed_images_are_refused_cleanly() {
         let image = fs::read(&file).unwrap();
         let img = Image::open(image.as_slice())
             .unwrap_or_else(|e| panic!("compat {compat}: open: {e:?}"));
-        // Cluster 0 holds data, so it is a compressed cluster: refused, never decoded wrongly.
+        // Cluster 0 holds data, so it is a compressed cluster, and it reads back as the source bytes.
         assert!(
-            matches!(img.map_cluster(0), Err(Error::Unsupported(_))),
+            matches!(img.map_cluster(0), Ok(ClusterKind::Compressed { .. })),
             "compat {compat}: {:?}",
             img.map_cluster(0)
         );
-        let mut buf = vec![0u8; 1000];
-        assert!(
-            matches!(img.read_at(0, &mut buf), Err(Error::Unsupported(_))),
-            "compat {compat}: read_at over a compressed cluster"
-        );
-        assert!(
-            matches!(read_all(&img, "compressed"), Err(Error::Unsupported(_))),
-            "compat {compat}: whole-disk read"
-        );
-        // Clusters qemu left unallocated still read as zeros next to the refused ones.
+        let all = read_all(&img, "compressed")
+            .unwrap_or_else(|e| panic!("compat {compat}: whole-disk read: {e}"));
+        assert!(all == src, "compat {compat}: differs from the source");
+        // Clusters qemu left unallocated still read as zeros next to the compressed ones.
         let mut hole = vec![0xffu8; 100];
         img.read_at(150_000, &mut hole).expect("hole reads");
         assert!(hole.iter().all(|&b| b == 0), "compat {compat}: hole");
