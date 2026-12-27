@@ -6,3 +6,4 @@ mod header;
 mod hostile;
 mod mapping;
 mod snapshots;
+mod zstdimg;

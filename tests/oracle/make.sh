@@ -49,6 +49,22 @@ for f in comp-512 comp-4k comp-extl2-16k; do
   $Q check --output=json -U "$f.qcow2" > "$f.check.json" 2>"$f.check.err" || true
 done
 rm -f comp.raw
+# compressed clusters with compression_type=zstd (`convert -c -o compression_type=zstd`; `qemuspecs:qcow2@v11.1.4§2`
+# and `§11`): `zimg.raw` is deterministic and mixes zeros, repeated text, hex digests, numbers and 6000 bytes of
+# incompressible data (python's seeded Random), and its length is not a cluster multiple. One image per descriptor shape,
+# as for the deflate images above. `.raw` is `qemu-img convert -O raw`, `.check.json` is `qemu-img check --output=json`.
+{ head -c 4096 /dev/zero; yes 'zstd compressed cluster of qcow2' | head -c 20000
+  python3 -c 'import random,sys; sys.stdout.buffer.write(random.Random(7).randbytes(6000))'
+  i=0; while [ $i -lt 400 ]; do echo $i | sha256sum; i=$((i+1)); done; seq 1 4000; head -c 3000 /dev/zero; } > zimg.raw
+$Q convert -c -f raw -O qcow2 -o compat=1.1,cluster_size=512,compression_type=zstd zimg.raw zstdimg-512.qcow2
+$Q convert -c -f raw -O qcow2 -o compat=1.1,cluster_size=4096,compression_type=zstd zimg.raw zstdimg-4k.qcow2
+$Q convert -c -f raw -O qcow2 -o compat=1.1,cluster_size=65536,compression_type=zstd zimg.raw zstdimg-64k.qcow2
+$Q convert -c -f raw -O qcow2 -o extended_l2=on,cluster_size=16384,compression_type=zstd zimg.raw zstdimg-extl2-16k.qcow2
+for f in zstdimg-512 zstdimg-4k zstdimg-64k zstdimg-extl2-16k; do
+  $Q convert -f qcow2 -O raw "$f.qcow2" "$f.raw"
+  $Q check --output=json -U "$f.qcow2" > "$f.check.json" 2>"$f.check.err" || true
+done
+rm -f zimg.raw
 for f in v2 v3 v3-4k empty overlay compressed prealloc zero corrupt-refcount extl2-16k extl2-32k; do
   $Q info --output=json -U "$f.qcow2" > "$f.info.json" 2>"$f.info.err" || true
   $Q check --output=json -U "$f.qcow2" > "$f.check.json" 2>"$f.check.err" || true

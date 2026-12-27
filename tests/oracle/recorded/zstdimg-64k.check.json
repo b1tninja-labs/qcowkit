@@ -1,0 +1,10 @@
+{
+    "image-end-offset": 393216,
+    "compressed-clusters": 2,
+    "total-clusters": 2,
+    "check-errors": 0,
+    "allocated-clusters": 2,
+    "filename": "zstdimg-64k.qcow2",
+    "format": "qcow2",
+    "fragmented-clusters": 2
+}
