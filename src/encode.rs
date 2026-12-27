@@ -92,6 +92,34 @@ pub fn l2_entry(host_offset: u64, cluster_bits: u32) -> Result<u64, Error> {
     Ok(host_offset | COPIED)
 }
 
+/// An L2 table entry for a compressed cluster whose data starts at byte `host_offset` and spans `sectors` 512-byte
+/// sectors (`qemuspecs:qcow2@v11.1.4§11`): bit 62 set, bit 63 (copied) clear, and with `x = 62 - (cluster_bits - 8)` the
+/// offset in bits 0 to x-1 and the number of sectors beyond the one holding the offset in bits x to 61.
+///
+/// `host_offset` must be a multiple of 512, so that `sectors` is exactly the number of sectors the data occupies
+/// (the descriptor counts from the sector holding the offset).
+///
+/// # Errors
+/// [`Error::Malformed`] when `cluster_bits` is outside 9 to 21, `host_offset` is not a multiple of 512 or is zero,
+/// `sectors` is zero or more than the field holds (`1 << (cluster_bits - 8)`); [`Error::TooLarge`] when the offset
+/// does not fit in x bits or reaches 2^56.
+pub fn compressed_entry(host_offset: u64, sectors: u64, cluster_bits: u32) -> Result<u64, Error> {
+    if !(9..=21).contains(&cluster_bits) {
+        return Err(Error::Malformed("cluster_bits"));
+    }
+    let x = 62 - (cluster_bits - 8);
+    if host_offset == 0 || host_offset & 511 != 0 {
+        return Err(Error::Malformed("compressed cluster offset"));
+    }
+    if host_offset >= 1 << x || host_offset >= OFFSET_LIMIT {
+        return Err(Error::TooLarge("compressed cluster offset"));
+    }
+    if sectors == 0 || sectors > 1 << (62 - x) {
+        return Err(Error::Malformed("compressed cluster sector count"));
+    }
+    Ok((1 << 62) | ((sectors - 1) << x) | host_offset)
+}
+
 /// A refcount table entry for a refcount block at `block_offset`.
 ///
 /// # Errors
@@ -318,6 +346,49 @@ mod tests {
         assert_eq!(refcount_table_entry(4096, 12), Ok(4096));
         let max = (1u64 << 56) - 512;
         assert_eq!(l2_entry(max, 9), Ok((1 << 63) | max));
+    }
+
+    #[test]
+    fn compressed_entries() {
+        // 4 KiB clusters: x = 62 - 4 = 58; the sector count sits in bits 58 to 61 and holds count - 1.
+        assert_eq!(compressed_entry(512, 1, 12), Ok((1 << 62) | 512));
+        assert_eq!(
+            compressed_entry(0x2200, 3, 12),
+            Ok((1 << 62) | (2 << 58) | 0x2200)
+        );
+        // 64 KiB: x = 62 - 8 = 54, the field is 8 bits wide so 256 sectors fit and 257 do not.
+        assert_eq!(
+            compressed_entry(1 << 20, 256, 16),
+            Ok((1 << 62) | (255 << 54) | (1 << 20))
+        );
+        assert!(matches!(
+            compressed_entry(1 << 20, 257, 16),
+            Err(Error::Malformed(_))
+        ));
+        assert!(matches!(
+            compressed_entry(1 << 20, 0, 16),
+            Err(Error::Malformed(_))
+        ));
+        // 2 MiB: x = 62 - 13 = 49, so the offset must stay below 2^49 (spec §11).
+        assert!(compressed_entry((1 << 49) - 512, 1, 21).is_ok());
+        assert!(matches!(
+            compressed_entry(1 << 49, 1, 21),
+            Err(Error::TooLarge(_))
+        ));
+        for bad in [0u64, 1, 511, 513] {
+            assert!(
+                matches!(compressed_entry(bad, 1, 12), Err(Error::Malformed(_))),
+                "{bad}"
+            );
+        }
+        for bits in [0u32, 8, 22] {
+            assert!(matches!(
+                compressed_entry(512, 1, bits),
+                Err(Error::Malformed(_))
+            ));
+        }
+        // never the copied bit
+        assert_eq!(compressed_entry(512, 1, 12).unwrap() >> 63, 0);
     }
 
     fn refs(block: &[u8]) -> Vec<u16> {

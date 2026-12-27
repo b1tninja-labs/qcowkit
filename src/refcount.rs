@@ -72,6 +72,31 @@ pub fn fill_block(
     Ok(())
 }
 
+/// Store `value` as entry `index` of a refcount block of `1 << order` bit entries that is zero there (the layout of
+/// [`fill_block`]: sub-byte widths least significant bit first, wider entries big endian). Out of range does nothing.
+pub(crate) fn set_entry(block: &mut [u8], index: u64, order: u32, value: u64) {
+    let bits = 1u64 << order;
+    if order >= 3 {
+        let width = 1usize << (order - 3);
+        let Some(at) = usize::try_from(index)
+            .ok()
+            .and_then(|i| i.checked_mul(width))
+        else {
+            return;
+        };
+        if let Some(e) = block.get_mut(at..at + width) {
+            let be = value.to_be_bytes();
+            e.copy_from_slice(&be[8 - width..]);
+        }
+    } else {
+        let bit = index.saturating_mul(bits);
+        let byte = usize::try_from(bit / 8).unwrap_or(usize::MAX);
+        if let Some(b) = block.get_mut(byte) {
+            *b |= u8::try_from(value << (bit % 8)).unwrap_or(0);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
