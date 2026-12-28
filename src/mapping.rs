@@ -73,26 +73,92 @@ const fn split_bitmap(bitmap: u64) -> (u32, u32) {
     (bitmap as u32, (bitmap >> 32) as u32)
 }
 
-/// An opened image: the source and its validated header.
+/// The data source of an image that has no external data file: it holds nothing and is never read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NoDataFile;
+
+impl ByteSource for NoDataFile {
+    fn len(&self) -> u64 {
+        0
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+        Err(Error::OutOfRange {
+            offset,
+            len: buf.len() as u64,
+        })
+    }
+}
+
+/// The refusal of an image that needs its external data file when none was supplied.
+const NEEDS_DATA_SOURCE: &str =
+    "external data file: supply the data source with Image::open_with_data_file";
+
+/// An opened image: the source and its validated header, and for an image with an external data file (incompatible
+/// bit 2, `qemuspecs:qcow2@v11.1.4§1`) the caller's second source holding the guest clusters. The core never opens
+/// files: the name in the header extension ([`crate::ext::external_data_file_name`]) is the caller's to resolve.
 #[derive(Debug)]
-pub struct Image<S: ByteSource> {
+pub struct Image<S: ByteSource, D: ByteSource = NoDataFile> {
     src: S,
+    data: Option<D>,
     header: Header,
 }
 
 impl<S: ByteSource> Image<S> {
-    /// Wrap `src` with an already validated `header` (tests and callers that parsed it themselves).
+    /// Wrap `src` with an already validated `header` (tests and callers that parsed it themselves). An image whose
+    /// header names an external data file cannot be read through this; see [`Image::from_parts_with_data_file`].
     pub const fn from_parts(src: S, header: Header) -> Self {
-        Self { src, header }
+        Self {
+            src,
+            data: None,
+            header,
+        }
     }
 
     /// Parse the header of `src` and open it.
     ///
     /// # Errors
-    /// Whatever [`Header::parse`] returns.
+    /// Whatever [`Header::parse`] returns, and [`Error::Unsupported`] naming the external data file when the image
+    /// has one (incompatible bit 2): such an image needs [`Image::open_with_data_file`].
     pub fn open(src: S) -> Result<Self, Error> {
         let header = Header::parse(&src)?;
-        Ok(Self { src, header })
+        if header.has_external_data_file() {
+            return Err(Error::Unsupported(NEEDS_DATA_SOURCE));
+        }
+        Ok(Self {
+            src,
+            data: None,
+            header,
+        })
+    }
+}
+
+impl<S: ByteSource, D: ByteSource> Image<S, D> {
+    /// Wrap `src` and `data` with an already validated `header`.
+    pub const fn from_parts_with_data_file(src: S, data: D, header: Header) -> Self {
+        Self {
+            src,
+            data: Some(data),
+            header,
+        }
+    }
+
+    /// Parse the header of `src` and open the image whose guest clusters are in `data`, the external data file
+    /// (`qemuspecs:qcow2@v11.1.4§1`, incompatible bit 2). `src` holds the qcow2 metadata only; every cluster that
+    /// the L2 tables map is read from `data` at the offset the descriptor gives, which equals the guest offset.
+    /// The file's name is [`crate::ext::external_data_file_name`]; resolving it is the caller's.
+    ///
+    /// # Errors
+    /// Whatever [`Header::parse`] returns; [`Error::Unsupported`] when the image has no external data file (use
+    /// [`Image::open`]).
+    pub fn open_with_data_file(src: S, data: D) -> Result<Self, Error> {
+        let header = Header::parse(&src)?;
+        if !header.has_external_data_file() {
+            return Err(Error::Unsupported(
+                "image has no external data file; use Image::open",
+            ));
+        }
+        Ok(Self::from_parts_with_data_file(src, data, header))
     }
 
     /// The header.
@@ -201,9 +267,10 @@ impl<S: ByteSource> Image<S> {
 
     /// The standard-descriptor reading of a host offset in an image without Extended L2 Entries.
     fn standard_or_unallocated(&self, host: u64) -> Result<ClusterKind, Error> {
-        if host == 0 {
+        if host == 0 && !self.header.has_external_data_file() {
             // Lines 592-595: offset 0 with bit 63 clear is unallocated; offset 0 with bit 63 set is only allowed with
-            // an external data file, which this release refuses. `locate` has already rejected the second case.
+            // an external data file. `locate` has already rejected the second case, and with an external data file
+            // it returns offset 0 only for the allocated guest cluster 0.
             return Ok(ClusterKind::Unallocated);
         }
         self.checked_host(host)?;
@@ -211,9 +278,18 @@ impl<S: ByteSource> Image<S> {
     }
 
     /// A cluster (or subcluster) may be cut short at the end of the file (a sparse tail); only its start must be
-    /// inside.
+    /// inside. With an external data file the clusters are in the data source; a mapping asked for without one
+    /// (`from_parts`) has nothing to check against.
     fn checked_host(&self, host: u64) -> Result<(), Error> {
-        if host >= self.src.len() {
+        let len = if self.header.has_external_data_file() {
+            match &self.data {
+                Some(d) => d.len(),
+                None => return Ok(()),
+            }
+        } else {
+            self.src.len()
+        };
+        if host >= len {
             return Err(Error::Malformed("host cluster outside the source"));
         }
         Ok(())
@@ -307,6 +383,13 @@ impl<S: ByteSource> Image<S> {
         // standard one, so the standard descriptor's reserved bits do not apply to it. A compressed cluster has no
         // subclusters (§12¶2) and its bitmap field is reserved, set to 0.
         if l2 & L2_COMPRESSED != 0 {
+            // `§1` (bit 2): with an external data file "neither compressed clusters nor internal snapshots are
+            // supported".
+            if self.header.has_external_data_file() {
+                return Err(Error::Malformed(
+                    "compressed cluster with an external data file",
+                ));
+            }
             if bitmap != 0 {
                 return Err(Error::Malformed(
                     "compressed cluster with a nonzero subcluster bitmap",
@@ -321,6 +404,7 @@ impl<S: ByteSource> Image<S> {
         }
         let host = l2 & OFFSET_MASK;
         let zero_flag = l2 & L2_ZERO != 0;
+        let external = h.has_external_data_file();
         // Lines 586-587: with version 2 or with extended L2 entries the zero flag is always 0.
         if zero_flag && (h.version < 3 || extended) {
             return Err(Error::Malformed(if extended {
@@ -343,12 +427,15 @@ impl<S: ByteSource> Image<S> {
                 ));
             }
             // §12¶8: an allocated subcluster needs a valid host cluster offset; 0 is not one without an external
-            // data file, which this release refuses.
-            if alloc != 0 && host == 0 {
+            // data file (`§11`: "The offset may only be 0 with bit 63 set ... when an external data file is used").
+            if alloc != 0 && host == 0 && !external {
                 return Err(Error::Malformed(
                     "allocated subcluster in a cluster with host offset 0",
                 ));
             }
+        }
+        if external && !zero_flag {
+            self.check_external_offset(guest_offset, l2, host, bitmap)?;
         }
         if zero_flag {
             // Lines 580-585: reads as zeros, host offset unused for reading, backing file not consulted.
@@ -358,13 +445,14 @@ impl<S: ByteSource> Image<S> {
                 bitmap,
             });
         }
-        if host == 0 && l2 & L2_COPIED != 0 {
-            // Lines 592-595: offset 0 with bit 63 set is only allowed with an external data file, refused here.
+        if host == 0 && l2 & L2_COPIED != 0 && !external {
+            // Lines 592-595: offset 0 with bit 63 set is only allowed with an external data file.
             return Err(Error::Malformed(
                 "host offset 0 with the copied bit (external data file)",
             ));
         }
-        if host == 0 && !extended {
+        // Offset 0 is guest cluster 0 only with the copied bit and an external data file (checked above).
+        if host == 0 && !extended && !(external && l2 & L2_COPIED != 0) {
             return Ok(Located::Unallocated);
         }
         Ok(Located::Standard {
@@ -372,6 +460,30 @@ impl<S: ByteSource> Image<S> {
             zero_flag,
             bitmap,
         })
+    }
+
+    /// `qemuspecs:qcow2@v11.1.4§1` (bit 2): "The offset field in the Standard Cluster Descriptor must match the guest
+    /// offset", the fixed host = guest mapping of `§11`. Called for a descriptor without the zero flag, whose offset is
+    /// not read and so is not held to this.
+    fn check_external_offset(
+        &self,
+        guest_offset: u64,
+        l2: u64,
+        host: u64,
+        bitmap: u64,
+    ) -> Result<(), Error> {
+        let h = &self.header;
+        let mapped = if h.has_extended_l2() {
+            split_bitmap(bitmap).0 != 0
+        } else {
+            host != 0 || l2 & L2_COPIED != 0
+        };
+        if mapped && host != (guest_offset >> h.cluster_bits) << h.cluster_bits {
+            return Err(Error::Malformed(
+                "external data file offset differs from the guest offset",
+            ));
+        }
+        Ok(())
     }
 
     /// Decode a compressed cluster descriptor (`qemuspecs:qcow2@v11.1.4§11`, "Compressed Clusters Descriptor").
@@ -476,11 +588,20 @@ impl<S: ByteSource> Image<S> {
                     let from = host_offset
                         .checked_add(within)
                         .ok_or(Error::Malformed("host offset"))?;
-                    let avail = self.src.len().saturating_sub(from);
+                    // With an external data file the guest clusters are in the caller's second source.
+                    let host_src: &dyn ByteSource = if self.header.has_external_data_file() {
+                        match &self.data {
+                            Some(d) => d,
+                            None => return Err(Error::Unsupported(NEEDS_DATA_SOURCE)),
+                        }
+                    } else {
+                        &self.src
+                    };
+                    let avail = host_src.len().saturating_sub(from);
                     let have = usize::try_from(avail).unwrap_or(usize::MAX).min(n);
                     let (head, tail) = chunk.split_at_mut(have);
                     if !head.is_empty() {
-                        self.src.read_at(from, head)?;
+                        host_src.read_at(from, head)?;
                     }
                     tail.fill(0);
                 }

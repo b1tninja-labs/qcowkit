@@ -267,11 +267,12 @@ fn unknown_compression_types_are_unsupported() {
     }
 }
 
+/// Bit 2 is read now (`qcow2.data-file`): the header parses and says so; `Image::open` is what refuses.
 #[test]
-fn external_data_file_is_refused() {
+fn external_data_file_bit_parses() {
     let mut b = v3();
     put64(&mut b, 72, 1 << 2);
-    assert!(matches!(parse(&b), Err(Error::Unsupported(m)) if m.contains("external data")));
+    assert!(parse(&b).unwrap().has_external_data_file());
 }
 
 /// `qemuspecs:qcow2@v11.1.4§1`: incompatible bit 4 is Extended L2 Entries; it is read, not refused, and the header

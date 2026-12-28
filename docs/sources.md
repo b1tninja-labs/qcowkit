@@ -188,3 +188,20 @@ position only and not re-read through the tool.
 
 To cite a line, find its row, then read the section with `qemuspecs_read` and `¶n` for the block. The `@v11.1.4` form
 resolves now that the tag is imported; a bare `qemuspecs:qcow2` reads the default pin, v11.2.0.
+
+## Update 2026-12-27: external data files (`qcow2.data-file`)
+
+Read through `qemuspecs:qcow2@v11.1.4` (MCP, no files): `§1` incompatible bit 2 and autoclear bit 1, `§4`/`§5` the name
+extension 0x44415441, `§11` L2 entry and standard descriptor, `§10`/`§11` for refcounts. What the code does with them:
+
+- The data file's clusters "are not refcounted" and "the offset field ... must match the guest offset" (`§1`); an L2 entry may
+  have offset 0 with bit 63 set only with a data file (`§11`). `Image::open_with_data_file(meta, data)` reads guest clusters
+  from `data` at that offset; `Image::open` refuses such an image with `Unsupported("external data file: supply the data
+  source with Image::open_with_data_file")`. Compressed descriptors and internal snapshots are Malformed with a data file (`§1`).
+- Autoclear bit 1 (raw external data) is informational: `qemu-img convert` still follows L2 with it set (an entry cleared by
+  hand reads zeros though the data file has bytes; `oracle_datafile::live_unallocated_and_zero_clusters_read_zeros_with_the_raw_bit_too`).
+  The spec's "may only be set with the data file bit" and "conflicts with backing files" are writer constraints and are not checked.
+- `check::check` reads the metadata file only: data file clusters take no reference, an allocated descriptor whose offset is not
+  its guest offset and a compressed descriptor are corruptions, and `data_clusters` equals qemu's `allocated-clusters` on the
+  recorded `df-on`/`df-off` images. Whether the data file exists or is long enough is not checked.
+- Fixtures `df-on`/`df-off` (`make.sh`): the `.data` file is what qemu left, the `.raw` is `qemu-img convert -O raw`.

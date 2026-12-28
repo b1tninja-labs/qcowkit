@@ -2,7 +2,7 @@
 # Deterministic qcow2 fixture builder. Read-only oracle use of qemu-img; writes only under $OUT.
 set -eu
 OUT="$1"; mkdir -p "$OUT"; cd "$OUT"
-rm -f *.qcow2 *.raw *.json *.txt
+rm -f *.qcow2 *.raw *.data *.json *.txt
 Q=qemu-img
 $Q --version | head -1 > version.txt
 # base raw with a little data
@@ -61,5 +61,16 @@ $Q snapshot -c one snap-1.qcow2
 for n in alpha beta-2 gamma; do $Q snapshot -c $n snap-3.qcow2; done
 $Q snapshot -c "long-snapshot-name-$(printf '%0200d' 7)" snap-long.qcow2
 for f in snap-0 snap-1 snap-3 snap-long; do $Q info --output=json $f.qcow2 > $f.info.json; done
-sha256sum *.qcow2 *.raw > SHA256SUMS
+# external data files (incompatible bit 2, `qemuspecs:qcow2@v11.1.4§1`): 4 KiB clusters, 64 KiB guest, data in guest clusters
+# 0, 1 (partly zeroed with `write -z`), 5 and 15. `df-on` has the raw external data bit (every cluster is allocated and
+# the data file is a standalone raw image), `df-off` does not (zero clusters are flagged in the L2 table, unwritten clusters
+# are unallocated). `.data` is the external data file as qemu left it, `.raw` is `qemu-img convert -O raw` of the qcow2,
+# the bytes `Image::open_with_data_file` must return. The name stored in the image is relative (`df-on.data`).
+for m in on off; do
+  $Q create -f qcow2 -o data_file=df-$m.data,data_file_raw=$m,cluster_size=4096 df-$m.qcow2 64k >/dev/null
+  qemu-io -f qcow2 -c 'write -P 0xab 0 8k' -c 'write -z 4k 2k' -c 'write -P 0xcd 20k 4k' -c 'write -P 0xee 60k 4k' df-$m.qcow2 >/dev/null
+  $Q convert -f qcow2 -O raw df-$m.qcow2 df-$m.raw
+  $Q check --output=json -U df-$m.qcow2 > df-$m.check.json 2>df-$m.check.err || true
+done
+sha256sum *.qcow2 *.raw *.data > SHA256SUMS
 ls -l *.qcow2
