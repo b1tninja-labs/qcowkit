@@ -1,0 +1,8 @@
+{
+    "image-end-offset": 20480,
+    "total-clusters": 16,
+    "check-errors": 0,
+    "allocated-clusters": 16,
+    "filename": "df-on.qcow2",
+    "format": "qcow2"
+}

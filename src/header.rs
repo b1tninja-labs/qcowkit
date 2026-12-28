@@ -40,6 +40,20 @@ impl Header {
         self.incompatible_features & INCOMPAT_EXTENDED_L2 != 0
     }
 
+    /// Whether guest clusters are stored in an external data file (incompatible feature bit 2,
+    /// `qemuspecs:qcow2@v11.1.4§1`). The image then needs a data source: [`Image::open_with_data_file`](crate::Image).
+    #[must_use]
+    pub const fn has_external_data_file(&self) -> bool {
+        self.incompatible_features & INCOMPAT_EXTERNAL_DATA != 0
+    }
+
+    /// Whether the "raw external data" autoclear bit (bit 1, `qemuspecs:qcow2@v11.1.4§1`) is set: the data file reads
+    /// as a standalone raw image. Reading still follows the L2 tables, as `qemu-img` does.
+    #[must_use]
+    pub const fn has_raw_external_data(&self) -> bool {
+        self.autoclear_features & AUTOCLEAR_RAW_EXTERNAL != 0
+    }
+
     /// The size in bytes of the unit that is allocated independently: one subcluster for an image with Extended L2
     /// Entries (the cluster size divided by the 32 subclusters of `qemuspecs:qcow2@v11.1.4§12¶2`), else the whole
     /// cluster. Only meaningful for a header that [`Header::parse`] accepted.
@@ -134,11 +148,18 @@ impl Header {
         if self.incompatible_features & INCOMPAT_CORRUPT != 0 {
             return Err(Error::Unsupported("corrupt bit set"));
         }
-        // Bits 2 and 3 are defined by the spec but refused by this release (ROADMAP D3). Bit 4 (extended L2 entries,
-        // `qemuspecs:qcow2@v11.1.4§12`) is read; see the cluster_bits check below.
-        if self.incompatible_features & INCOMPAT_EXTERNAL_DATA != 0 {
-            return Err(Error::Unsupported("external data file"));
+        // Bit 2 (`qemuspecs:qcow2@v11.1.4§1`): the guest clusters live in an external data file, which the caller
+        // supplies (`Image::open_with_data_file`); `Image::open` refuses such an image by name. "neither compressed
+        // clusters nor internal snapshots are supported" with it, so a snapshot table is malformed here. Bit 4
+        // (extended L2 entries, `§12`) is read; see the cluster_bits check below.
+        if self.has_external_data_file() && self.nb_snapshots != 0 {
+            return Err(Error::Malformed(
+                "internal snapshots with an external data file",
+            ));
         }
+        // Autoclear bit 1 (`§1`, "Raw external data bit") is informational for a reader: the text says it "may only be
+        // set if the External Data File bit is also set" and "conflicts with backing files", constraints on a writer.
+        // Autoclear bits never refuse an open, so neither is checked; reads follow the L2 tables either way.
         // Bit 3 (`qemuspecs:qcow2@v11.1.4§1`, `§2`): the compression_type field must be present and non-zero; 1 is zstd,
         // any other value is not defined.
         if self.incompatible_features & INCOMPAT_COMPRESSION_TYPE != 0 {
@@ -271,6 +292,8 @@ const MAX_REFCOUNT_TABLE_BYTES: u64 = 8 << 20;
 const INCOMPAT_CORRUPT: u64 = 1 << 1;
 /// Lines 109-120, bit 2.
 const INCOMPAT_EXTERNAL_DATA: u64 = 1 << 2;
+/// `qemuspecs:qcow2@v11.1.4§1`, autoclear bit 1: raw external data.
+const AUTOCLEAR_RAW_EXTERNAL: u64 = 1 << 1;
 /// Lines 121-125, bit 3.
 const INCOMPAT_COMPRESSION_TYPE: u64 = 1 << 3;
 /// Lines 126-130, bit 4.

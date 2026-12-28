@@ -4,12 +4,17 @@
 //! The specification (`qemuspecs:qcow2@v11.1.4§10` for refcounts, `§11` for L1 and L2 tables, `§1` for the header) does
 //! not define a "check". This one is built from the invariants those sections state:
 //!
+//! * with an external data file (incompatible bit 2, `§1`) the clusters of the *data file* "are not refcounted": an L2
+//!   entry then names a data file offset, which must equal the guest offset, takes no reference and is not looked up in
+//!   this file (the check reads the metadata file only and never needs the data source). The same entry is still
+//!   counted in [`Report::data_clusters`]. A compressed descriptor is a corruption there. See "External data files"
+//!   below;
 //! * every cluster of the file has a refcount (`§10`), and the refcount of a cluster is the number of references to it:
 //!   the header cluster, the refcount table, each refcount block, the L1 table, each L2 table, and each L1/L2 entry that
 //!   names a host cluster (a zero cluster that keeps a host offset, a preallocation, counts, `§11`);
 //! * a refcount table entry and an L1 entry are cluster aligned with reserved bits 0 (`§10`, `§11`), an L2 entry's
 //!   standard descriptor likewise, and the zero flag is 0 in version 2 images (`§11`); host offset 0 with the copied bit
-//!   is only for external data files, which this crate refuses (`§11`);
+//!   is only for external data files (`§11`);
 //! * a structure must lie in the file, and a cluster belongs to at most one metadata structure (a second claim on an
 //!   L2 table, refcount block, table or header cluster is a corruption, the claim is not counted and the structure is
 //!   not walked again);
@@ -31,6 +36,16 @@
 //! [`MAX_METADATA_BYTES`] bytes of metadata (`2^29`). Every table walked is capped by the header caps (L1 32 MiB,
 //! refcount table 8 MiB) and every table or block is read at most once, so the work is linear in the bytes read.
 //!
+//! # External data files
+//!
+//! `qemu-img check` on such an image counts the refcounts of the metadata file only, and its `allocated-clusters` counts
+//! L2 entries that map a guest cluster. This check does the same for the invariants it can state from the specification:
+//! the data file's clusters take no references (`§1`: "clusters in the external data file are not refcounted"), so
+//! `referenced_clusters` and the leak/corruption comparison cover the metadata file alone; an allocated standard
+//! descriptor (host offset nonzero, or zero with the copied bit) whose offset differs from its guest offset
+//! (`§1`: "must match the guest offset"), a compressed descriptor and an internal snapshot are corruptions. Whether the
+//! data file is present, long enough or holds the right bytes is not checked: this crate never sees it here.
+//!
 //! A compressed cluster (`§11`) references every host cluster its data may span: the descriptor gives the offset of the
 //! data, unaligned, and the number of 512-byte sectors it runs through, so the range is at most two clusters and a bit
 //! more, and each cluster it touches gains one reference, as `qemu-img check` counts them. Two compressed clusters that
@@ -38,7 +53,7 @@
 //! not walked specially by this check.
 
 use crate::refcount::entries_per_block;
-use crate::{ByteSource, Error, Image};
+use crate::{ByteSource, Error, Header};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -116,6 +131,12 @@ struct Walk<'a, S: ByteSource + ?Sized> {
     cb: u32,
     n: u64,
     version: u32,
+    /// The image has an external data file (`§1`, incompatible bit 2): L2 entries name data file offsets, not clusters of
+    /// this file.
+    external: bool,
+    /// The guest cluster index of the first entry of the L2 table being walked (an external data file's offsets must
+    /// equal the guest offsets).
+    l2_first: u64,
     refs: Vec<u32>,
     kind: Vec<u8>,
     bytes: u64,
@@ -283,7 +304,9 @@ impl<S: ByteSource + ?Sized> Walk<'_, S> {
         for k in 0..clusters {
             let got = self.read(buf, off + k * self.cs)?;
             let left = ix((entries - k * per).min(per));
-            for e in buf[..got].chunks_exact(8).take(left) {
+            for (i, e) in buf[..got].chunks_exact(8).take(left).enumerate() {
+                // L1 entry `k * per + i` covers `cs / 8` guest clusters (`§11`).
+                self.l2_first = (k * per + i as u64).saturating_mul(per);
                 self.l1_entry(be64(e), buf2)?;
             }
         }
@@ -362,8 +385,8 @@ impl<S: ByteSource + ?Sized> Walk<'_, S> {
         if got < ix(self.cs) {
             self.rep.corruptions += 1; // the table is cut short by the end of the file
         }
-        for e in buf[..got].chunks_exact(8) {
-            self.l2_entry(be64(e));
+        for (i, e) in buf[..got].chunks_exact(8).enumerate() {
+            self.l2_entry(be64(e), self.l2_first + i as u64);
         }
         Ok(())
     }
@@ -392,7 +415,42 @@ impl<S: ByteSource + ?Sized> Walk<'_, S> {
         }
     }
 
-    fn l2_entry(&mut self, e: u64) {
+    /// An L2 entry of an image with an external data file (`§1` bit 2, `§11`): `guest` is the guest cluster index. The
+    /// data file's clusters are not refcounted and not part of this file, so nothing is claimed.
+    fn external_l2_entry(&mut self, e: u64, guest: u64) {
+        if e == 0 {
+            return;
+        }
+        // "neither compressed clusters nor internal snapshots are supported".
+        if e & L2_COMPRESSED != 0 {
+            self.rep.corruptions += 1;
+            return;
+        }
+        if e & L2_RESERVED != 0 || (e & ZERO != 0 && self.version < 3) {
+            self.rep.corruptions += 1;
+        }
+        let host = e & OFFSET_MASK;
+        // `§11`: "The offset may only be 0 with bit 63 set ... when an external data file is used", so an allocated
+        // descriptor is a nonzero offset or the copied bit. A zero cluster's offset is not read.
+        if e & ZERO != 0 {
+            return;
+        }
+        if host == 0 && e & COPIED == 0 {
+            return;
+        }
+        if host != guest.saturating_mul(self.cs) {
+            self.rep.corruptions += 1; // `§1`: "must match the guest offset"
+        }
+        if !self.snapshot {
+            self.rep.data_clusters += 1;
+        }
+    }
+
+    fn l2_entry(&mut self, e: u64, guest: u64) {
+        if self.external {
+            self.external_l2_entry(e, guest);
+            return;
+        }
         if e == 0 {
             return;
         }
@@ -429,8 +487,7 @@ impl<S: ByteSource + ?Sized> Walk<'_, S> {
 /// walk reads more than [`MAX_METADATA_BYTES`]; the source's errors.
 /// Findings about its contents are reported in the [`Report`], not as errors.
 pub fn check<S: ByteSource + ?Sized>(src: &S) -> Result<Report, Error> {
-    let image = Image::open(src)?;
-    let h = image.header();
+    let h = &Header::parse(src)?;
     let (cb, cs, len) = (h.cluster_bits, h.cluster_size(), src.len());
     let n = len.div_ceil(cs);
     if n > MAX_CLUSTERS {
@@ -446,6 +503,8 @@ pub fn check<S: ByteSource + ?Sized>(src: &S) -> Result<Report, Error> {
         cb,
         n,
         version: h.version,
+        external: h.has_external_data_file(),
+        l2_first: 0,
         refs: vec![0u32; count],
         kind: vec![0u8; count],
         bytes: 0,

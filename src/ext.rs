@@ -40,7 +40,7 @@ pub const MAX_STRING_EXTENSION: usize = MAX_BACKING_NAME as usize;
 pub struct Extensions {
     /// The backing file format name (type 0xe2792aca), if present.
     pub backing_format: Option<Vec<u8>>,
-    /// The external data file name (type 0x44415441), if present; the image is then refused elsewhere.
+    /// The external data file name (type 0x44415441), if present: the caller resolves it to the data source.
     pub external_data_file: Option<Vec<u8>>,
 }
 
@@ -176,6 +176,19 @@ impl Extensions {
         })?;
         Ok(out)
     }
+}
+
+/// The external data file name (header extension 0x44415441, `qemuspecs:qcow2@v11.1.4§4` and `§5`), as bytes: never
+/// opened by the core, the caller resolves it (relative to the image, as qemu does) and passes the file to
+/// [`Image::open_with_data_file`](crate::Image::open_with_data_file). `None` when the extension is absent.
+///
+/// # Errors
+/// As [`Extensions::parse`].
+pub fn external_data_file_name<S: ByteSource + ?Sized>(
+    src: &S,
+    header: &Header,
+) -> Result<Option<Vec<u8>>, Error> {
+    Ok(Extensions::parse(src, header)?.external_data_file)
 }
 
 /// The backing file name: stored as bytes, not null terminated, never opened by the core. `None` when the image has no

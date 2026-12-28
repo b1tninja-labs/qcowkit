@@ -2,7 +2,8 @@
 //!
 //! The caller supplies bytes through [`ByteSource`]; the crate never opens a file, reads a clock or draws randomness.
 //! Hostile input fails with an [`Error`], never an abort or an unbounded allocation. The first release refuses
-//! encryption, writing extended L2 entries and external data files (ROADMAP D3). Compressed clusters and images
+//! encryption and writing extended L2 entries (ROADMAP D3). An image with an external data file is read through
+//! [`Image::open_with_data_file`], the caller supplying the data file as a second [`ByteSource`]. Compressed clusters and images
 //! with internal snapshots are read: an image with snapshots reads as its active L1 table says, and
 //! [`snapshots::list`] names the snapshots.
 #![no_std]
@@ -31,7 +32,7 @@ pub use backing::Backing;
 pub use error::Error;
 pub use header::Header;
 pub use layout::{Layout, Params};
-pub use mapping::{ClusterKind, Image, SubclusterKind};
+pub use mapping::{ClusterKind, Image, NoDataFile, SubclusterKind};
 pub use sink::ByteSink;
 pub use source::ByteSource;
 pub use writer::{Options, ZeroClusters, convert, convert_with};

@@ -5,6 +5,7 @@
 
 mod clean;
 mod damaged;
+mod datafile;
 mod hostile;
 mod snapshots;
 mod util;
