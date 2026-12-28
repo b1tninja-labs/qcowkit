@@ -1,15 +1,23 @@
-//! `qcow2.write`: convert a raw image into a qcow2 version 3 image (no compression, encryption or snapshots; spec lines
-//! 453-622 of `qcow2.rst`, see `docs/sources.md`).
+//! `qcow2.write` and `qcow2.write-compressed`: convert a raw image into a qcow2 version 3 image (no encryption or
+//! snapshots; spec lines 453-622 of `qcow2.rst`, see `docs/sources.md`).
 //!
 //! Two passes over the raw source, each one cluster at a time: the first counts the allocated clusters and the L2
 //! tables that hold them (so [`Layout::plan_with_order`] can size the file), the second writes. All-zero clusters are
 //! omitted by default (they read back as zeros through the unallocated path); with a backing file, or on request, they
 //! are written as explicit zero clusters instead. The output is a pure function of the raw bytes and the options.
+//!
+//! With [`Options::compress`] a cluster is stored as a raw DEFLATE stream (`qemuspecs:qcow2@v11.1.4§11`, compression
+//! type 0 of `§2`) when that takes fewer 512-byte sectors than a cluster has. Such a span is not cluster aligned: the
+//! data area is a run of sector-granular spans, a standard cluster starting at the next cluster boundary. Every host
+//! cluster a span touches has its refcount raised once per span (`§10`, as `check.rs` counts them and as qemu does), so
+//! the refcount blocks are produced in the second pass, in step with the spans, one block at a time. Both passes place
+//! the spans with the same packer and compress with the same encoder, so the placement is the same in both.
 
 use crate::backing::{Backing, first_cluster};
-use crate::encode::{l1_entry, l2_entry, refcount_table_entry};
+use crate::deflate::Deflater;
+use crate::encode::{compressed_entry, l1_entry, l2_entry, refcount_table_entry};
 use crate::layout::{Layout, Params};
-use crate::refcount::fill_block;
+use crate::refcount::{MAX_REFCOUNT_ORDER, entries_per_block, set_entry};
 use crate::zero::l2_zero_entry;
 use crate::{ByteSink, ByteSource, Error, Header};
 use alloc::vec;
@@ -40,6 +48,11 @@ pub struct Options<'a> {
     pub zero_clusters: ZeroClusters,
     /// Refcount entries are `1 << refcount_order` bits wide; 0 to 6 (qemu's default is 4).
     pub refcount_order: u32,
+    /// Store a cluster as a compressed (raw DEFLATE) cluster when its compressed form needs fewer 512-byte sectors than
+    /// a cluster has, and as a standard cluster otherwise. Refused with [`Error::Unsupported`] for a `refcount_order`
+    /// of 0: a host cluster shared by two compressed clusters needs a refcount of 2. With a backing file the all-zero
+    /// clusters stay explicit zero clusters and the rest may be compressed; the writer never writes extended L2 entries.
+    pub compress: bool,
 }
 
 impl Options<'_> {
@@ -51,6 +64,7 @@ impl Options<'_> {
             backing: None,
             zero_clusters: ZeroClusters::Omit,
             refcount_order: 4,
+            compress: false,
         }
     }
 }
@@ -62,8 +76,251 @@ struct Plan {
     raw_len: u64,
     virtual_size: u64,
     flag_zero: bool,
+    compress: bool,
     l2_tables: u64,
+    /// Host clusters the data area spans, the layout's `data_clusters`.
     data_clusters: u64,
+    /// Bytes of the data area up to the end of its last span.
+    data_bytes: u64,
+}
+
+/// The unit a compressed span is counted in (`qemuspecs:qcow2@v11.1.4§11`: 512-byte sectors).
+const SECTOR_BYTES: usize = 512;
+
+/// Where the packer put one cluster of the data area: bytes from the start of the data area, and the first and last
+/// host cluster (counted from the data area) the span touches.
+#[derive(Clone, Copy)]
+struct Span {
+    offset: u64,
+    first: u64,
+    last: u64,
+}
+
+/// Places standard clusters and compressed spans in the data area.
+///
+/// A standard cluster starts at the next cluster boundary; a compressed span starts at the next sector boundary and
+/// shares the host cluster it starts in with the spans before it. Each such sharing raises that cluster's refcount, so
+/// when the count would pass what `refcount_order` can hold the span starts at the next cluster boundary instead.
+/// `qemuspecs:qcow2@v11.1.4§10` and `§11`.
+struct Packer {
+    cs: u64,
+    cluster_bits: u32,
+    max_refcount: u64,
+    /// Bytes placed so far (a multiple of 512).
+    cursor: u64,
+    /// The refcount the cluster holding the end of the last span has.
+    last_count: u64,
+    /// Compressed spans must end below this offset, so that the descriptor can hold their offset once the metadata in
+    /// front of the data area is added (it is far smaller than half the range).
+    compressed_limit: u64,
+}
+
+impl Packer {
+    fn new(cluster_bits: u32, refcount_order: u32) -> Self {
+        let x = 62 - (cluster_bits - 8);
+        Self {
+            cs: 1 << cluster_bits,
+            cluster_bits,
+            max_refcount: if refcount_order >= MAX_REFCOUNT_ORDER {
+                u64::MAX
+            } else {
+                (1u64 << (1u32 << refcount_order)) - 1
+            },
+            cursor: 0,
+            last_count: 0,
+            compressed_limit: (1u64 << x.min(56)) / 2,
+        }
+    }
+
+    /// A standard cluster.
+    fn standard(&mut self) -> Span {
+        let offset = self.cursor.next_multiple_of(self.cs);
+        self.cursor = offset + self.cs;
+        self.last_count = 1;
+        let first = offset >> self.cluster_bits;
+        Span {
+            offset,
+            first,
+            last: first,
+        }
+    }
+
+    /// A compressed span of `len` bytes (a whole number of sectors is reserved); `None` when the descriptor could not
+    /// hold its offset, in which case nothing is placed.
+    fn compressed(&mut self, len: usize) -> Option<(Span, u64)> {
+        let sectors = len.div_ceil(SECTOR_BYTES) as u64;
+        let bytes = sectors * SECTOR_BYTES as u64;
+        let mut offset = self.cursor;
+        if offset % self.cs != 0 && self.last_count >= self.max_refcount {
+            offset = offset.next_multiple_of(self.cs);
+        }
+        if offset + bytes > self.compressed_limit {
+            return None;
+        }
+        let shared = offset % self.cs != 0;
+        let (first, last) = (
+            offset >> self.cluster_bits,
+            (offset + bytes - 1) >> self.cluster_bits,
+        );
+        self.last_count = if shared && first == last {
+            self.last_count + 1
+        } else {
+            1
+        };
+        self.cursor = offset + bytes;
+        Some((
+            Span {
+                offset,
+                first,
+                last,
+            },
+            sectors,
+        ))
+    }
+
+    /// The host clusters the data area spans.
+    fn clusters(&self) -> u64 {
+        self.cursor.div_ceil(self.cs)
+    }
+}
+
+/// What a source cluster becomes.
+enum Stored {
+    /// A standard cluster.
+    Standard(Span),
+    /// A compressed span of this many sectors, its bytes in the encoder's output buffer.
+    Compressed(Span, u64),
+}
+
+/// The encoder and its output buffer, when compression is on.
+struct Compressor {
+    deflater: Deflater,
+    out: Vec<u8>,
+}
+
+impl Compressor {
+    /// Compress `data` if that leaves the cluster at least a sector smaller; the stream is then in `self.out`.
+    fn try_compress(&mut self, data: &[u8]) -> bool {
+        self.out.clear();
+        self.deflater
+            .compress(data, data.len() - SECTOR_BYTES, &mut self.out)
+    }
+}
+
+/// Decide what cluster `buf` (non-zero) becomes and place it; both passes call this, so they place alike.
+fn place(packer: &mut Packer, comp: Option<&mut Compressor>, buf: &[u8]) -> Stored {
+    if let Some(c) = comp {
+        if buf.len() > SECTOR_BYTES && c.try_compress(buf) {
+            if let Some((span, sectors)) = packer.compressed(c.out.len()) {
+                return Stored::Compressed(span, sectors);
+            }
+        }
+    }
+    Stored::Standard(packer.standard())
+}
+
+/// Writes the refcount blocks as the data area fills: the metadata clusters in front of it have a refcount of 1, a
+/// data cluster has the number of spans that touch it.
+struct RefWriter {
+    block: Vec<u8>,
+    per_block: u64,
+    order: u32,
+    /// The next cluster whose refcount is to be stored.
+    next: u64,
+    total: u64,
+    blocks_offset: u64,
+    cs: u64,
+    written: u64,
+    /// The data cluster still open for more spans (its number counted from the data area) and its count so far.
+    open: Option<(u64, u64)>,
+    /// The next data cluster no span has touched yet.
+    touched: u64,
+}
+
+impl RefWriter {
+    fn new<K: ByteSink + ?Sized>(sink: &mut K, layout: &Layout, order: u32) -> Result<Self, Error> {
+        let cs = layout.cluster_size;
+        let mut w = Self {
+            block: vec![0u8; usize::try_from(cs).map_err(|_| Error::TooLarge("cluster"))?],
+            per_block: entries_per_block(cs, order)?,
+            order,
+            next: 0,
+            total: layout.total_clusters,
+            blocks_offset: layout.refcount_blocks_offset,
+            cs,
+            written: 0,
+            open: None,
+            touched: 0,
+        };
+        for _ in 0..layout.data_offset / cs {
+            w.push(sink, 1)?;
+        }
+        Ok(w)
+    }
+
+    fn push<K: ByteSink + ?Sized>(&mut self, sink: &mut K, count: u64) -> Result<(), Error> {
+        if self.next >= self.total {
+            return Err(Error::Malformed("the source changed between passes"));
+        }
+        let index = self.next % self.per_block;
+        set_entry(&mut self.block, index, self.order, count);
+        self.next += 1;
+        if index + 1 == self.per_block {
+            self.flush(sink)?;
+        }
+        Ok(())
+    }
+
+    fn flush<K: ByteSink + ?Sized>(&mut self, sink: &mut K) -> Result<(), Error> {
+        sink.write_at(self.blocks_offset + self.written * self.cs, &self.block)?;
+        self.written += 1;
+        self.block.fill(0);
+        Ok(())
+    }
+
+    /// A span touches data clusters `first..=last`; spans arrive in order and only the first cluster can be shared.
+    fn touch<K: ByteSink + ?Sized>(&mut self, sink: &mut K, span: Span) -> Result<(), Error> {
+        match self.open {
+            Some((c, n)) if c == span.first => self.open = Some((c, n + 1)),
+            Some((c, n)) if c < span.first && span.first == self.touched => {
+                self.push(sink, n)?;
+                self.open = Some((span.first, 1));
+            }
+            None if span.first == 0 => self.open = Some((0, 1)),
+            _ => return Err(Error::Malformed("the source changed between passes")),
+        }
+        for k in span.first + 1..=span.last {
+            if let Some((_, n)) = self.open {
+                self.push(sink, n)?;
+            }
+            self.open = Some((k, 1));
+        }
+        self.touched = span.last + 1;
+        Ok(())
+    }
+
+    /// Store the last open cluster, check that all `data_clusters` were touched and that the layout's refcount blocks
+    /// are all written.
+    fn finish<K: ByteSink + ?Sized>(
+        &mut self,
+        sink: &mut K,
+        data_clusters: u64,
+        blocks: u64,
+    ) -> Result<(), Error> {
+        if let Some((_, n)) = self.open.take() {
+            self.push(sink, n)?;
+        }
+        if self.touched != data_clusters || self.next != self.total {
+            return Err(Error::Malformed("the source changed between passes"));
+        }
+        if self.next % self.per_block != 0 {
+            self.flush(sink)?;
+        }
+        if self.written != blocks {
+            return Err(Error::Malformed("refcount block count"));
+        }
+        Ok(())
+    }
 }
 
 /// Convert `raw` into a qcow2 v3 image with clusters of `1 << cluster_bits` bytes and the default [`Options`]; see
@@ -111,26 +368,58 @@ where
     };
     // Validates cluster_bits, refcount_order and the size before anything is allocated.
     Layout::plan_with_order(&params(0, 0), opts.refcount_order)?;
+    if opts.compress && opts.refcount_order == 0 {
+        // A host cluster shared by two compressed clusters has a refcount of 2 (spec §10), which 1-bit entries cannot hold.
+        return Err(Error::Unsupported(
+            "compressed clusters need a refcount_order of at least 1",
+        ));
+    }
     let cs = 1usize << opts.cluster_bits;
     let flag_zero = opts.zero_clusters == ZeroClusters::Flag || opts.backing.is_some();
     let mut buf = vec![0u8; cs];
-    let (l2_tables, data_clusters) =
-        count_allocated(raw, cs, virtual_size, raw_len, flag_zero, &mut buf)?;
-    let layout = Layout::plan_with_order(&params(l2_tables, data_clusters), opts.refcount_order)?;
+    let mut compress = opts.compress;
+    let counted = loop {
+        let mut comp = compress.then(|| Compressor {
+            deflater: Deflater::new(),
+            out: Vec::with_capacity(cs),
+        });
+        let counted = count_allocated(
+            raw,
+            opts,
+            virtual_size,
+            raw_len,
+            flag_zero,
+            comp.as_mut(),
+            &mut buf,
+        )?;
+        // A span that straddles a cluster boundary can touch more host clusters than there are mapped clusters; the
+        // layout would refuse that when every L2 table is full. Then, and only then, nothing is compressed.
+        if compress && counted.data_clusters > counted.l2_tables.saturating_mul(cs as u64 / 8) {
+            compress = false;
+            continue;
+        }
+        break counted;
+    };
+    let layout = Layout::plan_with_order(
+        &params(counted.l2_tables, counted.data_clusters),
+        opts.refcount_order,
+    )?;
     let plan = Plan {
         layout,
         cs,
         raw_len,
         virtual_size,
         flag_zero,
-        l2_tables,
-        data_clusters,
+        compress,
+        l2_tables: counted.l2_tables,
+        data_clusters: counted.data_clusters,
+        data_bytes: counted.data_bytes,
     };
     write_front(sink, &plan, opts)?;
-    write_mappings(raw, sink, &plan, opts.cluster_bits, &mut buf)
+    write_mappings(raw, sink, &plan, opts, &mut buf)
 }
 
-/// The header cluster, the refcount table and the refcount blocks.
+/// The header cluster and the refcount table (the refcount blocks follow the data, in [`write_mappings`]).
 fn write_front<K: ByteSink + ?Sized>(
     sink: &mut K,
     plan: &Plan,
@@ -149,17 +438,7 @@ fn write_front<K: ByteSink + ?Sized>(
         )?;
         table[at..at + 8].copy_from_slice(&entry.to_be_bytes());
     }
-    sink.write_at(layout.refcount_table_offset, &table)?;
-    drop(table);
-    let mut block = vec![0u8; cs];
-    for i in 0..layout.refcount_blocks {
-        fill_block(&mut block, i, layout.total_clusters, opts.refcount_order)?;
-        sink.write_at(
-            layout.refcount_blocks_offset + i * layout.cluster_size,
-            &block,
-        )?;
-    }
-    Ok(())
+    sink.write_at(layout.refcount_table_offset, &table)
 }
 
 /// Pass 2: L2 tables and data clusters, collecting the L1 table as it goes, then the L1 table.
@@ -167,32 +446,61 @@ fn write_mappings<S, K>(
     raw: &S,
     sink: &mut K,
     plan: &Plan,
-    cluster_bits: u32,
+    opts: &Options<'_>,
     buf: &mut [u8],
 ) -> Result<(), Error>
 where
     S: ByteSource + ?Sized,
     K: ByteSink + ?Sized,
 {
+    let cluster_bits = opts.cluster_bits;
     let (layout, cs) = (&plan.layout, plan.cs);
+    let mut packer = Packer::new(cluster_bits, opts.refcount_order);
+    let mut comp = plan.compress.then(|| Compressor {
+        deflater: Deflater::new(),
+        out: Vec::with_capacity(cs),
+    });
+    let mut refs = RefWriter::new(sink, layout, opts.refcount_order)?;
+    // Bytes of the data area written so far; a gap before a span (after a compressed span, up to the next cluster
+    // boundary) is written as zeros so that the file has no hole.
+    let mut written = 0u64;
+    let zeros = vec![0u8; cs];
     let l2_entries = (cs / 8) as u64;
     let guest_clusters = plan.virtual_size.div_ceil(cs as u64);
     let mut l1 = zeroed(layout.l1_clusters, cs)?;
     let mut l2 = vec![0u8; cs];
-    let (mut next_l2, mut next_data) = (0u64, 0u64);
+    let mut next_l2 = 0u64;
     for group in 0..layout.l1_entries {
         l2.fill(0);
         let mut used = false;
         let first = group * l2_entries;
         for j in 0..l2_entries.min(guest_clusters.saturating_sub(first)) {
             let entry = if read_cluster(raw, first + j, cs, plan.raw_len, buf)? {
-                if next_data >= plan.data_clusters {
+                let stored = place(&mut packer, comp.as_mut(), buf);
+                let (span, sectors) = match stored {
+                    Stored::Standard(span) => (span, 0),
+                    Stored::Compressed(span, sectors) => (span, sectors),
+                };
+                if packer.cursor > plan.data_bytes {
                     return Err(Error::Malformed("the source changed between passes"));
                 }
-                let host = layout.data_offset + next_data * layout.cluster_size;
-                next_data += 1;
-                sink.write_at(host, buf)?;
-                l2_entry(host, cluster_bits)?
+                zero_fill(sink, layout.data_offset, &mut written, span.offset, &zeros)?;
+                let host = layout.data_offset + span.offset;
+                refs.touch(sink, span)?;
+                if let (Some(c), true) = (comp.as_mut(), sectors > 0) {
+                    c.out.resize(
+                        usize::try_from(sectors * SECTOR_BYTES as u64)
+                            .map_err(|_| Error::TooLarge("cluster"))?,
+                        0,
+                    );
+                    sink.write_at(host, &c.out)?;
+                    written = span.offset + sectors * SECTOR_BYTES as u64;
+                    compressed_entry(host, sectors, cluster_bits)?
+                } else {
+                    sink.write_at(host, buf)?;
+                    written = span.offset + cs as u64;
+                    l2_entry(host, cluster_bits)?
+                }
             } else if plan.flag_zero {
                 l2_zero_entry(None, cluster_bits)?
             } else {
@@ -213,10 +521,30 @@ where
             l1[at..at + 8].copy_from_slice(&l1_entry(l2_at, cluster_bits)?.to_be_bytes());
         }
     }
-    if next_l2 != plan.l2_tables || next_data != plan.data_clusters {
+    if next_l2 != plan.l2_tables || packer.cursor != plan.data_bytes {
         return Err(Error::Malformed("the source changed between passes"));
     }
+    // The last host cluster of the data area is filled up with zeros after a compressed span.
+    let end = plan.data_clusters * layout.cluster_size;
+    zero_fill(sink, layout.data_offset, &mut written, end, &zeros)?;
+    refs.finish(sink, plan.data_clusters, layout.refcount_blocks)?;
     sink.write_at(layout.l1_offset, &l1)
+}
+
+/// Write zeros over the data area from byte `*written` to byte `to` (`zeros` is one cluster of them).
+fn zero_fill<K: ByteSink + ?Sized>(
+    sink: &mut K,
+    base: u64,
+    written: &mut u64,
+    to: u64,
+    zeros: &[u8],
+) -> Result<(), Error> {
+    while *written < to {
+        let n = usize::try_from(to - *written).map_or(zeros.len(), |n| n.min(zeros.len()));
+        sink.write_at(base + *written, &zeros[..n])?;
+        *written += n as u64;
+    }
+    Ok(())
 }
 
 /// A zeroed buffer of `clusters` clusters; the count comes from [`Layout::plan`], which caps it.
@@ -245,18 +573,29 @@ fn read_cluster<S: ByteSource + ?Sized>(
     Ok(buf.iter().any(|&b| b != 0))
 }
 
-/// Pass 1: the number of L2 tables holding at least one allocated cluster, and the number of allocated clusters.
+/// What pass 1 found.
+struct Counted {
+    l2_tables: u64,
+    data_clusters: u64,
+    data_bytes: u64,
+}
+
+/// Pass 1: the number of L2 tables holding at least one allocated cluster, and the extent of the data area, placed
+/// exactly as pass 2 will place it.
 fn count_allocated<S: ByteSource + ?Sized>(
     raw: &S,
-    cs: usize,
+    opts: &Options<'_>,
     virtual_size: u64,
     raw_len: u64,
     flag_zero: bool,
+    mut comp: Option<&mut Compressor>,
     buf: &mut [u8],
-) -> Result<(u64, u64), Error> {
+) -> Result<Counted, Error> {
+    let cs = buf.len();
     let l2_entries = (cs / 8) as u64;
     let guest_clusters = virtual_size.div_ceil(cs as u64);
-    let (mut l2_tables, mut data_clusters) = (0u64, 0u64);
+    let mut packer = Packer::new(opts.cluster_bits, opts.refcount_order);
+    let mut l2_tables = 0u64;
     let mut group_used = false;
     for idx in 0..guest_clusters {
         if idx % l2_entries == 0 {
@@ -264,13 +603,17 @@ fn count_allocated<S: ByteSource + ?Sized>(
             group_used = false;
         }
         if read_cluster(raw, idx, cs, raw_len, buf)? {
-            data_clusters += 1;
+            place(&mut packer, comp.as_deref_mut(), buf);
             group_used = true;
         } else if flag_zero {
             group_used = true; // an explicit zero cluster needs its L2 table
         }
     }
-    Ok((l2_tables + u64::from(group_used), data_clusters))
+    Ok(Counted {
+        l2_tables: l2_tables + u64::from(group_used),
+        data_clusters: packer.clusters(),
+        data_bytes: packer.cursor,
+    })
 }
 
 /// The version 3 header for a planned image.
